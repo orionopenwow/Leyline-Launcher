@@ -27,6 +27,10 @@
 //!   punching, a mutual friend, community relays (docs/leyline/joining.md). The rules build everywhere; the network
 //!   side (`linknet`, iroh) only with the `link` feature on a desktop. On for friends with no site flag.
 //!
+//! * `relays`, `relaynode`: Be a node › Carry players as a real relay (iroh's relay server inside the launcher), the
+//!   cards relays sign, where launchers find them (friends, gossip, mirrors, the DHT) and which ones they use
+//!   (docs/leyline/run-a-relay.md). `relaynode` only with the `link` feature on a desktop.
+//!
 //! See docs/P2P-AND-TORRENT.md.
 
 pub mod bencode;
@@ -40,14 +44,19 @@ pub mod gossip;
 pub mod link;
 #[cfg(all(feature = "link", desktop))]
 pub mod linknet;
+pub mod mailbox; // the blind mailbox of a community relay: sealed boxes for offline friends (p2p/mailbox.rs)
 pub mod magnet;
 pub mod mesh;
 pub mod nat;
 pub mod node;
+pub mod relays;
+#[cfg(all(feature = "link", desktop))]
+pub mod relaynode;
 pub mod sha1;
 pub mod share;
 pub mod torrent;
 pub mod transfer;
+pub mod worldlist;
 
 #[cfg(all(feature = "app", desktop))] // desktop only (mobile.rs)
 pub mod cmds;

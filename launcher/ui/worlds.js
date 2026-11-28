@@ -77,6 +77,8 @@
       acts.append(btn("Play", "btn primary", () => play(t.id), "wd-play"), btn("Invite a friend", "btn", () => invite(t.id), "wd-invite"),
         btn("Stop", "btn small", () => stop(t.id), "wd-stop"));
       c.append(acts);
+      if (window.LeylineWorldList) c.append(window.LeylineWorldList.switchFor(t.id));   // List this world (worldlist.js)
+      if (window.LeylineWorldOpts) c.append(window.LeylineWorldOpts.boxFor(t.id));   // Friends can join without an invite, Name this world (worldopts.js)
       if (S.invite && S.invite.kind === t.id) c.append(inviteBox(S.invite));
     } else {
       c.append(mk("b", "wd-card-h", t.title));

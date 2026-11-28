@@ -32,6 +32,7 @@ PAGES = (
     ("way-forward", "The way forward"),   # the plan after the server closed (26 Nov 2026): what works today, what is coming (docs/UNSTOPPABLE.md)
     ("network", "The network"),
     ("passport", "The Passport"),   # log in with no server: your launcher key, devices, recovery (coming; docs/UNSTOPPABLE.md)
+    ("privacy", "Privacy"),   # what Leyline keeps (nothing on any server of ours), who sees each record, how to delete things
     ("getting-started", "Getting started"),   # the player guide (the launcher's Help and Find your game files link it). TODO(owner): his words
     ("play", "Play"),
     ("single-player", "Single player"),   # one click, no server: the original world, Quick start, Characters, a friend (docs/SINGLE-PLAYER-ONE-CLICK.md)
@@ -51,7 +52,9 @@ PAGES = (
     ("host-for-friends", "Host for friends"),   # Play with friends in the launcher: one invite, Ready for friends?, fixes (ui/hostfriends.js)
     ("always-on", "Keep your realm up 24/7"),
     ("join-network", "Bring your server"),   # an existing server joins with Hero Key sign-in (setup.py join-network)
+    ("bring-your-server", "Open a door on your server"),   # an existing server joins with no relay: the Leyline door (hosting/kit/tools/door)
     ("be-a-node", "Help carry the network"),   # community nodes (hosting/relay/wurelay/nodes.py)
+    ("run-a-relay", "Run a relay"),   # Be a node › Carry players: iroh's relay server inside the launcher (p2p/relaynode.rs)
     ("launcher", "Launcher"),
     ("mobile", "On your phone"),   # the phone app and the browser on a phone (stream/mobile_page.py is the showcase, /wrath/mobile)
     ("den", "Your Den"),   # Your Den: open it, build, invite (the Forge page's My Den section links it)
@@ -64,11 +67,11 @@ TITLES = dict(PAGES)
 # The contents, grouped (audit 12 Nov: one flat list of 24 mixed player, host and developer pages). Every page is in
 # exactly one group; within a group, this order.
 GROUPS = (
-    ("Start", ("index", "way-forward", "getting-started", "passport", "launcher", "hero-key", "mobile", "agents")),
+    ("Start", ("index", "way-forward", "getting-started", "passport", "privacy", "launcher", "hero-key", "mobile", "agents")),
     ("Play", ("play", "single-player", "solo", "friends", "guide-play-with-friends", "joining", "characters", "den", "den-invite", "commands", "wrath-unleashed")),
-    ("Host", ("host-a-realm", "host-for-friends", "hosting", "always-on", "join-network")),
+    ("Host", ("host-a-realm", "host-for-friends", "hosting", "always-on", "join-network", "bring-your-server")),
     ("Make mods", ("mods", "publishing", "themes")),
-    ("Network", ("network", "be-a-node", "cross-server", "unite")),
+    ("Network", ("network", "be-a-node", "run-a-relay", "cross-server", "unite")),
 )
 GROUP_OF = {n: g for g, names in GROUPS for n in names}
 BASE = "/wrath/docs"

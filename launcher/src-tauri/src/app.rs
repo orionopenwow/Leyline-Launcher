@@ -750,7 +750,12 @@ async fn join_invite(core: State<'_, Core>, client: String, link: String) -> Res
     if guest.is_some() || lasting {
         use crate::host::worldfriends as wf;
         let profile = core.client(&client)?;
-        if profile.build != clients::Build::V335a {
+        // Leyline Solo's first-era world says so in its link (host/coop.rs with_era)
+        let classic = crate::host::coop::classic_link(&link);
+        if classic && profile.build != clients::Build::V1121 {
+            return Err("Your friend's world plays with a first-era game folder: pick that one.".into());
+        }
+        if !classic && profile.build != clients::Build::V335a {
             return Err(if lasting { "Your friend's world plays with a Wrath game folder: pick that one." } else { "Your friend's Den plays with a Wrath game folder: pick that one." }.into());
         }
         let (lan, at) = crate::host::denways::ways_in(&link);
@@ -782,6 +787,7 @@ async fn join_invite(core: State<'_, Core>, client: String, link: String) -> Res
         let (user, pass) = if lasting {
             let app = settings::app_dir();
             let (addr, rid3, secret3, game, ticket) = (address.clone(), rid.clone(), secret.clone(), profile.path.clone(), guest.clone());
+            let host_key = crate::p2p::link::key_in(&link);
             let claimed = blocking(move || {
                 let peer = crate::identity::peer_identity()?;
                 let mut old: Vec<String> = Vec::new();
@@ -796,8 +802,13 @@ async fn join_invite(core: State<'_, Core>, client: String, link: String) -> Res
                 old.dedup();
                 // the Passport: a new join uses this world's own world key (and keeps a login agreement); a world
                 // joined before with the root key keeps using it (passport.rs, Joined.key)
-                let (signer, pp) = crate::passport::claim_for(&app, &peer, &rid3);
+                let (signer, mut pp) = crate::passport::claim_for(&app, &peer, &rid3);
                 let v2 = pp.v2;
+                // a host on this player's Friends list gets the reach record (host/coop.rs): countersigning, and Join
+                // by Passport without an invite
+                if v2 {
+                    pp.reach = crate::host::coop::reach_for_claim(&app, &peer, &rid3, host_key, now_secs());
+                }
                 let (u, p, rec) = wf::claim_at_passport(&addr, &signer, &rid3, &secret3, ticket.as_ref().map(|(u, p)| (u.as_str(), p.as_str())), &old, &pp)?;
                 if let Some(r) = rec {
                     let _ = crate::passport::keep_player_login(&app, &r);
@@ -844,6 +855,32 @@ async fn join_invite(core: State<'_, Core>, client: String, link: String) -> Res
     Ok(Joined { address, name, guest: None, way: String::new(), tried: Vec::new() })
 }
 
+/// Join a realm through its Leyline door (door.rs, docs/leyline/bring-your-server.md): the login agreement with the
+/// door (this Passport's world key for the realm), then the game points at the realm and signs in with the login the
+/// door made. `door` and `key` are the Realms page's `realm.door`; `address` is `realm.address` (host:login port).
+#[tauri::command]
+async fn door_join(core: State<'_, Core>, client: String, realm_id: String, door: String, key: String, address: String) -> Result<Joined, String> {
+    let profile = core.client(&client)?;
+    let (host, port) = door.rsplit_once(':').ok_or("That realm's door doesn't look right.")?;
+    let auth = address.rsplit_once(':').filter(|(h, _)| *h == host).and_then(|(_, p)| p.parse::<u16>().ok()).ok_or("That realm's door and address don't match.")?;
+    let d = crate::door::Door { realm_id, key: key.to_ascii_lowercase(), host: host.to_string(), port: port.parse().map_err(|_| "That realm's door doesn't look right.")?, auth_port: auth };
+    if !crate::door::host_ok(&d.host) || !crate::identity::peer_id_ok(&d.realm_id) {
+        return Err("That realm's door doesn't look right.".into());
+    }
+    let app = settings::app_dir();
+    let d2 = d.clone();
+    let c = blocking(move || crate::door::agree(&app, &d2)).await?;
+    let _ = crate::herokey::set_login(&profile.path, &c.account, None);
+    let s = crate::hybrid::Session { user: c.account.clone(), pass: c.password.clone(), realm: None, enter: false, pick: None, make: None };
+    let (message, hybrid) = point_and_play_with(&core, &client, &d.realmlist(), true, Some(s), false)?;
+    let (auto, why) = match hybrid {
+        Ok(()) => (true, String::new()),
+        Err(e) => (false, e),
+    };
+    let guest = GuestJoin { auto, account: c.account, password: if auto { String::new() } else { c.password }, why, message };
+    Ok(Joined { address: d.realmlist(), name: String::new(), guest: Some(guest), way: "door".into(), tried: Vec::new() })
+}
+
 /// What Invite friends made: the link to send (one friend, 24 hours) and the tunnel as it is now.
 #[derive(Serialize)]
 struct DenInvite {
@@ -855,14 +892,24 @@ struct DenInvite {
     tunnel: crate::host::litenet::TunnelState,
     /// The ways in the link, in the order the friend's launcher tries them (host/denways.rs).
     ways: Vec<InviteWay>,
+    /// The world's own name (host/coop.rs world_name) and the host's name, as the friend sees them.
+    world: String,
+    host: String,
 }
 
-/// One way in: "lan" (same network), "own" (your own address), "relay"; on or not, and why, in a line.
+/// One way in: "lan" (same network), "key" (by this PC's key from anywhere), "own" (your own address), "relay"; on
+/// or not, and why, in a line.
 #[derive(Serialize, Debug, Clone, PartialEq)]
 struct InviteWay {
     id: &'static str,
     ok: bool,
     line: String,
+}
+
+impl From<crate::host::coop::Way> for InviteWay {
+    fn from(w: crate::host::coop::Way) -> Self {
+        InviteWay { id: w.id, ok: w.ok, line: w.line }
+    }
 }
 
 /// The same network way: Den Lite's direct listener opened on this ask (`<dens>/den-lite.direct-want`; it reads it
@@ -944,6 +991,9 @@ fn den_invite_with(name: Option<&str>, tunnel: bool) -> Result<DenInvite, String
             let public = litenet::public_key(&seed)?;
             litenet::TunnelState { relay: realms::RELAY.into(), realm_id: litenet::realm_id(&public), ..Default::default() }
         };
+        // from anywhere by this PC's key (p2p/link.rs), as single player's Invite a friend: Den Lite's friends'
+        // listeners offered behind the invite's knock
+        let key_way: InviteWay = crate::host::coop::key_way(&den_offer_by_key(&l, &tunnel.realm_id, &secret)).into();
         let g = l.guest_add(name)?;
         let link = litenet::invite_link(realms::RELAY, &tunnel.realm_id, &secret, Some((&g.user, &g.pass)));
         // the other ways (host/denways.rs): the same network, the player's own address
@@ -958,22 +1008,40 @@ fn den_invite_with(name: Option<&str>, tunnel: bool) -> Result<DenInvite, String
         let at = own.filter(|_| lan.is_some());
         let relay_way = if !tunnel_on {
             InviteWay { id: "relay", ok: false, line: "Leyline relay: not started (a test).".into() }
-        } else if tunnel.last_error.is_empty() {
-            InviteWay { id: "relay", ok: true, line: "Leyline relay: on (works from anywhere; the relay only passes the game's connection through).".into() }
         } else {
-            InviteWay { id: "relay", ok: false, line: format!("Leyline relay: {}", tunnel.last_error) }
+            crate::host::coop::relay_way(&tunnel).into()
         };
         let code = crate::host::denhost::code_from_link(&link).unwrap_or_default();
-        let link = crate::host::denways::with_ways(&link, lan.as_deref(), at.as_deref());
-        Ok(DenInvite { link, code, name: g.name, expires: g.expires, tunnel, ways: vec![lan_way, own_way, relay_way] })
+        let link = crate::p2p::link::with_my_key(&crate::host::denways::with_ways(&link, lan.as_deref(), at.as_deref()));
+        let host = invite_host_name();
+        Ok(DenInvite { link, code, name: g.name, expires: g.expires, tunnel, ways: vec![lan_way, key_way, own_way, relay_way], world: crate::host::coop::world_name(&root, "Your Den"), host })
     }
 }
 
-/// The relay tunnel for this Den Lite (host/litenet.rs), as Invite friends and the resume start it.
+/// Your Den from anywhere by this PC's key (p2p/link.rs `offer_world`): Den Lite's friends' login and world
+/// listeners (`den-lite.remote`) behind the invite's knock, its realm list naming its own port (no relay address).
+fn den_offer_by_key(l: &crate::host::lite::Binary, realm_id: &str, secret: &str) -> Result<(), String> {
+    use crate::host::{lite::DenLite, litenet};
+    let dens = l.den_dir();
+    let (lp, wp) = litenet::remote_ports(&dens).ok_or("Your Den's server isn't ready for friends")?;
+    crate::host::coop::forget_relay_address(&dens);
+    crate::p2p::link::offer_world(realm_id, secret, lp, wp)
+}
+
+/// The host's name on invites: the Passport's, else the Friends profile's.
+fn invite_host_name() -> String {
+    crate::identity::peer_identity().map(|me| crate::host::coop::host_name(&settings::app_dir(), &me, now_secs())).unwrap_or_default()
+}
+
+/// The relay tunnel for this Den Lite (host/litenet.rs), as Invite friends and the resume start it. With no relay
+/// configured (host/coop.rs), nothing is started: "none", at once.
 fn den_tunnel(l: &crate::host::lite::Binary, root: &Path) -> Result<crate::host::litenet::TunnelState, String> {
     use crate::host::{lite::DenLite, litenet};
     let seed = litenet::load_or_create_key(&litenet::key_path(root))?;
     let secret = crate::host::lite::invite_secret(root)?;
+    if !crate::host::coop::relay_configured() {
+        return Ok(crate::host::coop::no_relay(&litenet::realm_id(&litenet::public_key(&seed)?)));
+    }
     Ok(litenet::start(litenet::Setup {
         endpoint: litenet::Endpoint::relay(realms::RELAY),
         relay_name: realms::RELAY.into(),
@@ -1011,7 +1079,12 @@ fn den_share_resume() -> Result<bool, String> {
     if litenet::remote_ports(&l.den_dir()).is_none() {
         return Err("Your Den's server is from before friends could join.".into());
     }
-    den_tunnel(&l, &root).map(|_| true)
+    let t = den_tunnel(&l, &root)?;
+    // friends' links keep working by key too
+    if let Ok(secret) = lite::invite_secret(&root) {
+        let _ = den_offer_by_key(&l, &t.realm_id, &secret);
+    }
+    Ok(true)
 }
 
 /// The Friends list on Your Den (host/denhost.rs): who is in now, the friends' logins that still work, and whether
@@ -1153,7 +1226,11 @@ fn den_net_state() -> crate::host::litenet::TunnelState {
 async fn den_net_stop() -> Result<(), String> {
     blocking(|| {
         crate::host::litenet::stop();
-        crate::host::denhost::set_sharing(&crate::host::lite::root(&crate::settings::app_dir()), false);
+        let root = crate::host::lite::root(&crate::settings::app_dir());
+        if let Ok(pk) = crate::host::litenet::load_or_create_key(&crate::host::litenet::key_path(&root)).and_then(|k| crate::host::litenet::public_key(&k)) {
+            crate::p2p::link::withdraw_world(&crate::host::litenet::realm_id(&pk));
+        }
+        crate::host::denhost::set_sharing(&root, false);
         let l = crate::host::lite::Binary::find(&crate::settings::app_dir());
         if l.exe.is_some() {
             l.guest_revoke_all()?;
@@ -2352,6 +2429,8 @@ fn close_stopping(app: AppHandle, k: Option<crate::host::engine::Kind>) {
     use crate::host::engine as eng;
     CLOSE_ASKED.store(true, std::sync::atomic::Ordering::SeqCst);
     std::thread::spawn(move || {
+        // listed worlds leave the network's lists now (their closing records), whether or not the world stops
+        listing_close_all();
         if let Some(k) = k {
             let p = world_paths(k);
             eng::setup_log(&p, "Leyline is closing: saving and stopping the world");
@@ -2436,10 +2515,12 @@ async fn world_invite_link(kind: String) -> Result<WorldInviteLink, String> {
         let (lan, _) = denways::ways_in(&d.link);
         let me = crate::identity::peer_identity()?;
         let app = settings::app_dir();
-        let name = crate::p2p::friends::Book::load(&app, &me, now_secs()).0.profile.name;
+        // the host's name (the Passport's, else the Friends profile's) and the world's own name, when given
+        let name = crate::host::coop::host_name(&app, &me, now_secs());
+        let world_name = crate::host::coop::given_world_name(&crate::host::worldshare::dir(&world_paths(k).root));
         // this PC's device key when its connections run (world_invite_now offered the world by key): friends dial it
         let device = crate::p2p::link::device_in(&d.link).map(|k| crate::identity::hex(&k));
-        let inv = invite::make(&me, &invite::Make { world: &rid, kind: k.word(), name: &name, secret: &secret, user: &user, pass: &pass, lan: lan.as_deref(), device: device.as_deref(), now: now_secs() })?;
+        let inv = invite::make(&me, &invite::Make { world: &rid, kind: k.word(), name: &name, secret: &secret, user: &user, pass: &pass, lan: lan.as_deref(), device: device.as_deref(), world_name: &world_name, now: now_secs() })?;
         let (app_link, site_link) = invite::links(&inv);
         let expires = invite::open(&inv, now_secs())?.expires;
         Ok(WorldInviteLink { invite: inv, app_link, site_link, expires, ways: d.ways })
@@ -2453,6 +2534,8 @@ async fn world_invite_link(kind: String) -> Result<WorldInviteLink, String> {
 struct InviteCard {
     title: String,
     name: String,
+    /// The world's own name, when its host gave it one.
+    world_name: String,
     peer: String,
     kind: String,
     expires: u64,
@@ -2464,7 +2547,7 @@ struct InviteCard {
 #[tauri::command]
 fn invite_open(invite: String) -> Result<InviteCard, String> {
     let inv = crate::host::invite::open(&invite, now_secs())?;
-    Ok(InviteCard { title: inv.title(None), name: inv.name.clone(), peer: inv.peer.clone(), kind: inv.kind.clone(), expires: inv.expires, ways: crate::host::invite::ways(&inv), link: inv.legacy_link() })
+    Ok(InviteCard { title: inv.title(None), name: inv.name.clone(), world_name: inv.world_name.clone(), peer: inv.peer.clone(), kind: inv.kind.clone(), expires: inv.expires, ways: crate::host::invite::ways(&inv), link: inv.legacy_link() })
 }
 
 /// Settings › Stop my world when the game closes.
@@ -2970,6 +3053,104 @@ async fn chars_backup_settings(holders: Option<usize>, keep: Option<bool>) -> Re
     blocking(move || crate::host::charsave::set_settings(&settings::app_dir(), holders, keep)).await
 }
 
+// ---- visits to a friend's world, and moving there for good (host/visits.rs; ui/characters.js)
+
+fn visits_hub() -> Result<std::sync::Arc<crate::p2p::friendnet::Hub>, String> {
+    crate::p2p::friendnet::current().ok_or_else(|| "Turn your friends list on first (Friends page).".to_string())
+}
+
+/// Who is away, friends' worlds that take visitors, visitors on this PC's world, and this PC's rules for visitors.
+#[tauri::command]
+async fn visits_view() -> Result<crate::host::visits::View, String> {
+    blocking(|| Ok(crate::host::visits::view(&settings::app_dir()))).await
+}
+
+/// Ask friends which of their worlds take visitors (answers arrive by themselves).
+#[tauri::command]
+async fn visits_ask() -> Result<String, String> {
+    blocking(|| {
+        let h = visits_hub()?;
+        let n = crate::host::visits::ask_offers(&crate::host::charsave::HubLink(&h));
+        Ok(if n == 0 { "No friend could be asked right now.".to_string() } else { format!("Asked {n} friends which worlds take visitors.") })
+    })
+    .await
+}
+
+/// "Go": take a character to a friend's world (`move_for_good`: move it there).
+#[tauri::command]
+async fn visit_go(id: String, friend: String, realm: String, move_for_good: Option<bool>) -> Result<String, String> {
+    blocking(move || {
+        let app = settings::app_dir();
+        let h = visits_hub()?;
+        let env = crate::host::visits::LocalEnv::new(&app);
+        let link = crate::host::charsave::HubLink(&h);
+        let t = crate::host::visits::now_secs();
+        if move_for_good == Some(true) {
+            crate::host::visits::move_go(&app, &link, &env, &id, &friend, &realm, t)
+        } else {
+            crate::host::visits::visit_go(&app, &link, &env, &id, &friend, &realm, t)
+        }
+    })
+    .await
+}
+
+/// "Go home".
+#[tauri::command]
+async fn visit_home(id: String) -> Result<String, String> {
+    blocking(move || {
+        let app = settings::app_dir();
+        let h = visits_hub()?;
+        crate::host::visits::go_home(&app, &crate::host::charsave::HubLink(&h), &crate::host::visits::LocalEnv::new(&app), &id)
+    })
+    .await
+}
+
+/// "What came home" (or what the checkpoints prove, while the friend's world doesn't answer).
+#[tauri::command]
+async fn visit_review(id: String) -> Result<crate::host::visits::Review, String> {
+    blocking(move || {
+        let app = settings::app_dir();
+        crate::host::visits::review_now(&app, &crate::host::visits::LocalEnv::new(&app), &id)
+    })
+    .await
+}
+
+/// Accept what came home (the lines picked).
+#[tauri::command]
+async fn visit_accept(id: String, picks: Vec<String>) -> Result<String, String> {
+    blocking(move || {
+        let app = settings::app_dir();
+        let hub = crate::p2p::friendnet::current();
+        let link = hub.as_ref().map(|h| crate::host::charsave::HubLink(h));
+        crate::host::visits::accept(&app, &crate::host::visits::LocalEnv::new(&app), link.as_ref().map(|l| l as &dyn crate::host::charsave::FriendLink), &id, &picks, crate::host::visits::now_secs())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn visit_dismiss(id: String) -> Result<(), String> {
+    blocking(move || crate::host::visits::dismiss(&settings::app_dir(), &id)).await
+}
+
+/// A world's rules for visitors: "Accept visitors' characters", the tier, newcomers.
+#[tauri::command]
+async fn visits_rule(kind: String, visitors: bool, tier: String, newcomers: bool) -> Result<(), String> {
+    let k = world_kind(&kind)?;
+    let tier = crate::host::visits::Tier::from_word(&tier).ok_or("[other] That isn't a visit tier.")?;
+    blocking(move || crate::host::visits::set_rule(&settings::app_dir(), k, crate::host::visits::WorldRule { visitors, tier, newcomers })).await
+}
+
+/// "Send home" on the list of visitors.
+#[tauri::command]
+async fn visits_send_home(id: String) -> Result<String, String> {
+    blocking(move || {
+        let app = settings::app_dir();
+        let h = visits_hub()?;
+        crate::host::visits::send_home(&app, &crate::host::visits::LocalEnv::new(&app), &crate::host::charsave::HubLink(&h), &id, crate::host::visits::now_secs())
+    })
+    .await
+}
+
 /// Invite a friend into a single player world while it runs (host/worldshare.rs): its own key on the Leyline relay
 /// (private, the tunnel Your Den uses: one at a time on this PC), the same network through the launcher's own
 /// forwarder, and one friend's login (a player, made over the world's console) in the link.
@@ -3002,27 +3183,8 @@ fn world_invite_now(k: crate::host::engine::Kind) -> Result<DenInvite, String> {
     ingame_sync_start();
     // one tunnel on this PC: another world's (or Your Den's, which can't run beside a world: the same login port)
     // gives way
-    let now = litenet::state();
-    if now.running && now.realm_id != mine {
-        litenet::stop();
-        std::thread::sleep(Duration::from_millis(300));
-    }
-    let mut tunnel = litenet::start(litenet::Setup {
-        endpoint: litenet::Endpoint::relay(realms::RELAY),
-        relay_name: realms::RELAY.into(),
-        seed,
-        name: k.realm_name().into(),
-        invite_secret: secret.clone(),
-        den_dir: share.clone(),
-        realm_list: true,
-    });
-    for _ in 0..40 {
-        if tunnel.connected || !tunnel.last_error.is_empty() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-        tunnel = litenet::state();
-    }
+    // the old relay tunnel only when a relay is configured (host/coop.rs): with none, no start and no wait
+    let tunnel = invite_tunnel(&mine, seed, k.realm_name(), &secret, &share);
     // the friend's login
     let (user, pass) = ws::new_guest()?;
     let [create, addon] = ws::guest_lines(&user, &pass)?;
@@ -3038,40 +3200,299 @@ fn world_invite_now(k: crate::host::engine::Kind) -> Result<DenInvite, String> {
             Err(e) => (None, InviteWay { id: "lan", ok: false, line: format!("Same network: off ({e}). Allow Leyline on private networks in your firewall, then Invite again.") }),
         },
     };
-    let relay_way = if tunnel.last_error.is_empty() {
-        InviteWay { id: "relay", ok: true, line: "Leyline relay: on (works from anywhere; the relay only passes the game's connection through).".into() }
-    } else {
-        InviteWay { id: "relay", ok: false, line: format!("Leyline relay: {}", tunnel.last_error) }
-    };
+    let relay_way: InviteWay = crate::host::coop::relay_way(&tunnel).into();
     let own_way = InviteWay { id: "own", ok: false, line: "Your own address: not used for a single player world.".into() };
     let link = litenet::invite_link(realms::RELAY, &mine, &secret, Some((&user, &pass)));
     let code = denhost::code_from_link(&link).unwrap_or_default();
     let link = wf::with_mark(&denways::with_ways(&link, lan.as_deref(), None));
     // from anywhere by key, no relay of ours (p2p/link.rs): the link carries this PC's key, never an address
-    let key_way = match crate::p2p::link::offer_world(&mine, &secret, front, eng::WORLD_PORT) {
-        Ok(()) => InviteWay { id: "key", ok: true, line: "From anywhere: on (your friend's launcher reaches this PC by its key; nothing of ours in between).".into() },
-        Err(e) => InviteWay { id: "key", ok: false, line: format!("From anywhere: off ({e}).") },
-    };
+    let offered = crate::p2p::link::offer_world(&mine, &secret, front, eng::WORLD_PORT);
+    let key_way: InviteWay = crate::host::coop::key_way(&offered).into();
     let link = crate::p2p::link::with_my_key(&link);
     // the game's Leyline tab shows it to the host (ov_world_share)
     let _ = eng::sql(&p, "acore_characters", &format!("{} {}", wf::INGAME_TABLES, wf::share_sql(true, &link, now_secs())));
-    Ok(DenInvite { link, code, name: "your friend".into(), expires: now_secs() + wf::TICKET_DAYS * 86_400, tunnel, ways: vec![lan_way, key_way, own_way, relay_way] })
+    let world = crate::host::coop::world_name(&share, k.realm_name());
+    if offered.is_ok() {
+        door_open(k.word(), &share, seed, &world, &secret);
+    }
+    Ok(DenInvite { link, code, name: "your friend".into(), expires: now_secs() + wf::TICKET_DAYS * 86_400, tunnel, ways: vec![lan_way, key_way, own_way, relay_way], world, host: invite_host_name() })
 }
 
-/// A world on the public list, from anywhere (p2p/dht.rs `publish_realm` under the world's realm key: this PC's
-/// connection key as its endpoint, no address; put again every 30 minutes while the launcher runs). `listed` false
-/// takes it off. Sharing the world ending takes it off too. Not kept across launches yet.
+// ---- List this world (p2p/worldlist.rs; docs/leyline/host-for-friends.md "List your world"): the world card's
+// switch, the heartbeat kept fresh while the world runs, and the Realms page's Join and Report for listed worlds.
+
+/// A world card's listing: on or off (kept per world), the player's region, the world's tags.
+#[derive(Serialize)]
+struct WorldListedView {
+    listed: bool,
+    region: String,
+    tags: Vec<String>,
+    regions: &'static [&'static str],
+    all_tags: &'static [&'static str],
+    running: bool,
+}
+
+#[tauri::command]
+async fn world_listed_get(kind: String) -> Result<WorldListedView, String> {
+    let k = world_kind(&kind)?;
+    blocking(move || {
+        let s = crate::p2p::worldlist::load(&settings::app_dir());
+        let w = s.worlds.get(k.word()).cloned().unwrap_or_default();
+        Ok(WorldListedView { listed: w.listed, region: s.region, tags: w.tags, regions: realms::REGIONS, all_tags: crate::p2p::worldlist::TAGS,
+            running: crate::host::engine::status(&world_paths(k)).running })
+    })
+    .await
+}
+
+/// List this world (or take it off): the choice is kept, and while the world runs its signed heartbeat is put on
+/// the network now and every few minutes (`listing_loop`). Off: a signed closing record, the DHT pointer withdrawn,
+/// the public code closed.
 #[tauri::command]
 async fn world_set_listed(kind: String, listed: bool) -> Result<bool, String> {
     let k = world_kind(&kind)?;
     blocking(move || {
-        use crate::host::{litenet, worldshare as ws};
-        let share = ws::dir(&world_paths(k).root);
-        std::fs::create_dir_all(&share).map_err(|e| e.to_string())?;
-        let seed = litenet::load_or_create_key(&litenet::key_path(&share))?;
-        let dev = if listed { crate::p2p::link::my_device_hex() } else { None };
-        crate::p2p::link::list_world(&settings::app_dir(), seed, listed, dev.as_deref())?;
+        let app = settings::app_dir();
+        if listed {
+            if !crate::host::engine::status(&world_paths(k)).running {
+                return Err(format!("Start {} first: a world is listed while it runs.", k.title()));
+            }
+            crate::p2p::link::my_keys_hex().ok_or("Listing a world needs this PC's connections on (Settings › Network).")?;
+        }
+        let w = crate::p2p::worldlist::set_listed(&app, k.word(), listed, now_secs())?;
+        if listed {
+            listing_publish(k, &w)?;
+        } else {
+            listing_withdraw(k);
+        }
+        listing_loop_start();
         Ok(listed)
+    })
+    .await
+}
+
+/// The player's region (one per PC) and a world's tags, for its listing.
+#[tauri::command]
+async fn world_listing_details(kind: String, region: Option<String>, tags: Option<Vec<String>>) -> Result<(), String> {
+    let k = world_kind(&kind)?;
+    blocking(move || {
+        let app = settings::app_dir();
+        crate::p2p::worldlist::set_details(&app, Some(k.word()), region.as_deref(), tags.as_deref())?;
+        let s = crate::p2p::worldlist::load(&app);
+        if let Some(w) = s.worlds.get(k.word()).filter(|w| w.listed) {
+            if crate::host::engine::status(&world_paths(k)).running {
+                listing_publish(k, w)?;
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// The world's signed listing record as it is now (JSON), for the website's hand-kept record list
+/// (site/mesh-records.json; docs/leyline/hosting.md "List your world").
+#[tauri::command]
+async fn world_listing_record(kind: String) -> Result<String, String> {
+    let k = world_kind(&kind)?;
+    blocking(move || {
+        let s = crate::p2p::worldlist::load(&settings::app_dir());
+        let w = s.worlds.get(k.word()).filter(|w| w.listed).cloned().ok_or("List the world first.")?;
+        let (_, _, rec) = listing_record(k, &w, false)?;
+        Ok(rec.to_string())
+    })
+    .await
+}
+
+/// The world's realm key and id (made with its share folder, as an invite makes them).
+fn listing_key(k: crate::host::engine::Kind) -> Result<([u8; 32], String), String> {
+    use crate::host::{litenet, worldshare as ws};
+    let share = ws::dir(&world_paths(k).root);
+    std::fs::create_dir_all(&share).map_err(|e| e.to_string())?;
+    let seed = litenet::load_or_create_key(&litenet::key_path(&share))?;
+    Ok((seed, litenet::realm_id(&litenet::public_key(&seed)?)))
+}
+
+static LISTING_SEQ: Mutex<u64> = Mutex::new(0);
+
+/// A listed world's heartbeat now (or its closing record): (realm seed, device key, record).
+fn listing_record(k: crate::host::engine::Kind, w: &crate::p2p::worldlist::WorldListing, closing: bool) -> Result<([u8; 32], String, serde_json::Value), String> {
+    use crate::host::engine as eng;
+    let app = settings::app_dir();
+    let (seed, _) = listing_key(k)?;
+    let (peer, device) = if closing { (String::new(), String::new()) } else { crate::p2p::link::my_keys_hex().ok_or("Listing a world needs this PC's connections on (Settings › Network).")? };
+    let p = world_paths(k);
+    let (players, bots) = if closing { (0, 0) } else { listing_counts(&p) };
+    let name = crate::identity::peer_identity().ok()
+        .map(|me| crate::p2p::friends::Book::load(&app, &me, now_secs()).0.profile.name)
+        .filter(|n| !n.trim().is_empty())
+        .map(|n| format!("{n}'s world"))
+        .unwrap_or_else(|| k.realm_name().to_string());
+    let ruleset = if crate::host::spsettings::supports(k) {
+        let ws = crate::host::spsettings::current(&p, &eng::load_state(&p));
+        format!("{} · levelling ×{}", k.title(), ws.xp_rate)
+    } else {
+        k.title().to_string()
+    };
+    let s = crate::p2p::worldlist::load(&app);
+    let f = crate::p2p::worldlist::Facts {
+        name, template: k.word().into(), ruleset, players, bots, max_players: k.player_limit() as u64, version: env!("CARGO_PKG_VERSION").into(),
+        region: s.region, tags: w.tags.clone(), peer, device: device.clone(), code: w.code.clone(), since: w.since, build: 12340,
+    };
+    let seq = {
+        let mut g = LISTING_SEQ.lock().map_err(|_| "busy")?;
+        *g = crate::p2p::worldlist::next_seq(*g, now_secs() * 1000);
+        *g
+    };
+    Ok((seed, device, crate::p2p::worldlist::heartbeat(seed, seq, now_secs(), &f, closing)?))
+}
+
+/// Players and bots online on a world now (bots: the playerbots' RNDBOT accounts); zeros when it doesn't answer.
+fn listing_counts(p: &crate::host::engine::Paths) -> (u64, u64) {
+    let q = "SELECT SUM(a.username NOT LIKE 'RNDBOT%'), SUM(a.username LIKE 'RNDBOT%') FROM characters c \
+             JOIN acore_auth.account a ON a.id = c.account WHERE c.online <> 0";
+    let out = crate::host::engine::query(p, "acore_characters", q).unwrap_or_default();
+    let mut it = out.split_whitespace().map(|x| x.parse::<u64>().unwrap_or(0));
+    (it.next().unwrap_or(0), it.next().unwrap_or(0))
+}
+
+/// Open a listed world's door by key (the claims' front, the connection's offer, the public code) and put its
+/// heartbeat where it travels.
+fn listing_publish(k: crate::host::engine::Kind, w: &crate::p2p::worldlist::WorldListing) -> Result<(), String> {
+    use crate::host::{engine as eng, worldfriends as wf, worldshare as ws};
+    let (seed, rid) = listing_key(k)?;
+    let share = ws::dir(&world_paths(k).root);
+    let secret = ws::invite_secret(&share)?;
+    if !wf::front_running() {
+        let front = wf::front_start(eng::LOGIN_PORT, world_friends_of(k, &rid, &secret))?;
+        crate::p2p::link::offer_world(&rid, &secret, front, eng::WORLD_PORT)?;
+    }
+    crate::p2p::worldlist::set_public(&rid, Some(&w.code));
+    let (seed2, device, rec) = listing_record(k, w, false)?;
+    debug_assert_eq!(seed, seed2);
+    crate::p2p::worldlist::spread(&settings::app_dir(), seed, &rec, Some(&device), true);
+    Ok(())
+}
+
+/// Take a world off the list: its public code closed, a signed closing record, the DHT pointer withdrawn.
+fn listing_withdraw(k: crate::host::engine::Kind) {
+    // only a world that was listed from this PC: a world never listed says nothing on the network
+    if !crate::p2p::worldlist::load(&settings::app_dir()).worlds.contains_key(k.word()) {
+        return;
+    }
+    let Ok((seed, rid)) = listing_key(k) else { return };
+    crate::p2p::worldlist::set_public(&rid, None);
+    let w = crate::p2p::worldlist::WorldListing::default();
+    match listing_record(k, &w, true) {
+        Ok((_, _, rec)) => {
+            crate::p2p::worldlist::spread(&settings::app_dir(), seed, &rec, None, false);
+        }
+        Err(_) => {
+            if let Ok(key) = crate::p2p::dht::Key::from_seed(seed) {
+                let _ = crate::p2p::dht::publish_realm(&settings::app_dir(), key, false, vec![], vec![], None, vec![]);
+            }
+        }
+    }
+}
+
+static LISTING_LOOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// What the listing loop has put (worldlist::Ticker), shared with `listing_close_all` on exit.
+static LISTING_TICKER: std::sync::Mutex<Option<crate::p2p::worldlist::Ticker>> = std::sync::Mutex::new(None);
+
+/// Leyline is exiting: each listed world it put on the network gets its signed closing record (best effort: at most
+/// a second and a half, then Leyline goes anyway and the record runs out on its own).
+fn listing_close_all() {
+    let acts = LISTING_TICKER.lock().map(|t| t.as_ref().map(|t| t.on_exit()).unwrap_or_default()).unwrap_or_default();
+    if acts.is_empty() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for a in acts {
+            if let crate::p2p::worldlist::Action::Withdraw(w) = &a {
+                if let Some(k) = crate::host::engine::Kind::from_word(w) {
+                    listing_withdraw(k);
+                }
+            }
+            if let Ok(mut t) = LISTING_TICKER.lock() {
+                t.get_or_insert_with(Default::default).done(&a, now_secs());
+            }
+        }
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(Duration::from_millis(1500));
+}
+
+/// The listed worlds' heartbeats, kept fresh while they run (`worldlist::Ticker`: every `REFRESH`), withdrawn when
+/// they stop or are unlisted. One thread, started when a world is listed or at launch when one was.
+fn listing_loop_start() {
+    use std::sync::atomic::Ordering;
+    if LISTING_LOOP.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        loop {
+            let s = crate::p2p::worldlist::load(&settings::app_dir());
+            let listed: Vec<String> = s.worlds.iter().filter(|(_, w)| w.listed).map(|(k, _)| k.clone()).collect();
+            let running = |w: &str| crate::host::engine::Kind::from_word(w).is_some_and(|k| crate::host::engine::status(&world_paths(k)).running);
+            let acts = LISTING_TICKER.lock().map(|mut t| t.get_or_insert_with(Default::default).tick(now_secs(), &listed, &running)).unwrap_or_default();
+            for a in acts {
+                let ok = match &a {
+                    crate::p2p::worldlist::Action::Publish(w) => crate::host::engine::Kind::from_word(w)
+                        .is_some_and(|k| s.worlds.get(w).is_some_and(|wl| listing_publish(k, wl).is_ok())),
+                    crate::p2p::worldlist::Action::Withdraw(w) => {
+                        if let Some(k) = crate::host::engine::Kind::from_word(w) {
+                            listing_withdraw(k);
+                        }
+                        true
+                    }
+                };
+                if ok {
+                    if let Ok(mut t) = LISTING_TICKER.lock() {
+                        t.get_or_insert_with(Default::default).done(&a, now_secs());
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    });
+}
+
+/// Join a world a player listed (the Realms page's Join, `leyline://realm/<id>`): its record's keys and public code
+/// as an invite link, the usual join (by key, then the lasting-login claim). No invite needed.
+#[tauri::command]
+async fn listed_world_join(core: State<'_, Core>, client: String, realm_id: String) -> Result<Joined, String> {
+    if !realms::realm_id_ok(&realm_id) {
+        return Err("That isn't a world's id.".into());
+    }
+    let mut found = crate::p2p::worldlist::find(&realm_id);
+    if found.is_none() {
+        let dir = core.dir.clone();
+        found = blocking(move || {
+            let _ = realms::fetch_all(&dir);
+            Ok(crate::p2p::worldlist::find(&realm_id))
+        })
+        .await?;
+    }
+    let l = found.ok_or("That world isn't listed right now: its host may have stopped it. Try Refresh in a minute.")?;
+    join_invite(core, client, l.link).await
+}
+
+/// Report a listed world: hidden for this player at once (their own block list); with `council`, a report signed by
+/// this player's key is kept to send the council, and returned as text to copy.
+#[tauri::command]
+async fn listed_world_report(realm_id: String, reason: String, council: bool) -> Result<Option<String>, String> {
+    blocking(move || {
+        if !realms::realm_id_ok(&realm_id) {
+            return Err("That isn't a world's id.".into());
+        }
+        let app = settings::app_dir();
+        crate::p2p::mesh::set_local_block(&app, &format!("r-{realm_id}"), true)?;
+        if !council {
+            return Ok(None);
+        }
+        let me = crate::identity::peer_identity()?;
+        let rec = crate::p2p::worldlist::report_record(&me, &realm_id, &reason, now_secs())?;
+        crate::p2p::worldlist::keep_report(&app, &rec)?;
+        Ok(Some(rec.to_string()))
     })
     .await
 }
@@ -3089,9 +3510,7 @@ fn world_share_off(k: crate::host::engine::Kind) {
     if let Some(m) = &mine {
         crate::p2p::link::withdraw_world(m);
     }
-    if let Ok(seed) = litenet::load_or_create_key(&litenet::key_path(&share)) {
-        let _ = crate::p2p::link::list_world(&settings::app_dir(), seed, false, None); // off the public list too
-    }
+    listing_withdraw(k); // off the public list too (kept listed: back on at the next start, p2p/worldlist.rs)
     ws::lan_stop();
     wf::front_stop();
     if let Some(w) = world_friends_here(k) {
@@ -3108,6 +3527,108 @@ fn friends_world_closed(kind: &str) {
             std::thread::spawn(move || h.presence_all(true));
         }
     }
+}
+
+// ---- co-op from anywhere (host/coop.rs): the invite's relay tunnel only when configured, Join by Passport's door,
+// a world's own name
+
+/// The old relay tunnel for an invite (host/litenet.rs), only when a relay is configured; then up to 8 seconds for
+/// it to come up. With none (this build), "none" at once: an invite never waits on it.
+fn invite_tunnel(realm_id: &str, seed: [u8; 32], name: &str, secret: &str, share: &Path) -> crate::host::litenet::TunnelState {
+    use crate::host::litenet;
+    crate::host::coop::tunnel_for_invite(
+        crate::host::coop::relay_configured(),
+        || {
+            // one tunnel on this PC: another world's (or Your Den's) gives way
+            let now = litenet::state();
+            if now.running && now.realm_id != realm_id {
+                litenet::stop();
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            litenet::start(litenet::Setup {
+                endpoint: litenet::Endpoint::relay(realms::RELAY),
+                relay_name: realms::RELAY.into(),
+                seed,
+                name: name.into(),
+                invite_secret: secret.into(),
+                den_dir: share.to_path_buf(),
+                realm_list: true,
+            })
+        },
+        litenet::state,
+        40,
+        Duration::from_millis(200),
+        || crate::host::coop::no_relay(realm_id),
+    )
+}
+
+/// Join by Passport (host/coop.rs): while this world is shared and its host lets friends join without an invite,
+/// friends' presence carries its door (sent now). Off: the door is taken back.
+fn door_open(kind: &str, share: &Path, seed: [u8; 32], world: &str, secret: &str) {
+    let Some(h) = crate::p2p::friendnet::current() else { return };
+    let door = if crate::host::coop::friends_join(share, false) {
+        let dev = crate::p2p::link::my_device_hex();
+        crate::identity::PeerIdentity::from_seed(seed).ok().zip(dev).and_then(|(rk, d)| crate::host::coop::make_door(&rk, kind, world, secret, &d, now_secs()).ok())
+    } else {
+        None
+    };
+    *h.door.lock().unwrap() = door;
+    if h.state.lock().map(|s| s.running).unwrap_or(false) {
+        std::thread::spawn(move || h.presence_all(true));
+    }
+}
+
+/// A world's share folder by its word ("classic": Leyline Solo's).
+fn coop_share(kind: &str) -> Result<PathBuf, String> {
+    if kind == "classic" {
+        return Ok(classic_paths().share);
+    }
+    Ok(crate::host::worldshare::dir(&world_paths(world_kind(kind)?).root))
+}
+
+/// "Friends can join without an invite" for a world: read (`on` None) or set. On by default for a world shared with
+/// friends. Setting it while the world is shared opens or closes its door at once.
+#[tauri::command]
+async fn world_friends_join(kind: String, on: Option<bool>) -> Result<bool, String> {
+    blocking(move || {
+        use crate::host::{coop, litenet, worldshare as ws};
+        let share = coop_share(&kind)?;
+        if let Some(on) = on {
+            coop::set_friends_join(&share, on)?;
+            if litenet::key_path(&share).is_file() && share.join("invite.secret").is_file() {
+                let seed = litenet::load_or_create_key(&litenet::key_path(&share))?;
+                let shared = crate::p2p::friendnet::current().is_some_and(|h| h.door.lock().unwrap().as_ref().is_some_and(|d| d["doc"]["k"].as_str() == Some(kind.as_str())));
+                if on || shared {
+                    let usual = if kind == "classic" { crate::host::classic::REALM_NAME } else { world_kind(&kind)?.realm_name() };
+                    door_open(&kind, &share, seed, &coop::world_name(&share, usual), &ws::invite_secret(&share)?);
+                }
+            }
+        }
+        Ok(coop::friends_join(&share, false))
+    })
+    .await
+}
+
+/// Name a world (shown on invites and to friends); "" takes the name off. The name kept.
+#[tauri::command]
+async fn world_set_name(kind: String, name: String) -> Result<String, String> {
+    blocking(move || crate::host::coop::set_world_name(&coop_share(&kind)?, &name)).await
+}
+
+/// Join a friend's world from the Friends list, no invite (host/coop.rs door): the link `join_invite` takes, built
+/// from the door in their latest presence (checked: the world's signature, fresh, from that friend).
+#[tauri::command]
+async fn friends_door_join(peer_id: String) -> Result<String, String> {
+    blocking(move || {
+        let h = friends_hub()?;
+        let b = h.book.lock().unwrap();
+        let key = b.friend_key(&h.me, &peer_id).ok_or("That friend isn't on your list.")?;
+        let door = b.friends.iter().filter_map(|f| f.presence.as_ref()).find(|p| p["msg"]["from"].as_str() == Some(key.as_str())).map(|p| p["msg"]["body"]["door"].clone());
+        drop(b);
+        let d = crate::host::coop::check_door(&door.unwrap_or_default(), now_secs()).map_err(|_| "Their world isn't open to friends right now: ask them for an invite.".to_string())?;
+        Ok(crate::host::coop::door_link(&d, &key))
+    })
+    .await
 }
 
 /// A Built-in engine world as its friends' claims need it (host/worldfriends.rs).
@@ -3395,6 +3916,12 @@ async fn friends_profile(name: String, status: String, share_playing: bool, lan:
             p.name = name.chars().take(32).collect();
             p.status = status.chars().take(80).collect();
             p.share_playing = share_playing;
+            // the Passport's "playing now" choice follows the switch (friends.rs Vis)
+            if !share_playing {
+                p.vis.playing = "me".into();
+            } else if p.vis.playing == "me" {
+                p.vis.playing = "friends".into();
+            }
             p.lan = if ["off", "friends", "everyone"].contains(&lan.as_str()) { lan } else { "friends".into() };
             p.mailbox = mailbox;
             p.seq += 1;
@@ -3520,7 +4047,49 @@ async fn friends_join(peer_id: String) -> Result<String, String> {
 
 #[tauri::command]
 async fn passport_state() -> Result<serde_json::Value, String> {
-    blocking(|| Ok(crate::passport::page(&*friends_hub()?))).await
+    blocking(|| {
+        let app = settings::app_dir();
+        let lock = crate::vault::status(&app);
+        if lock["passphrase"] == true && lock["unlocked"] != true {
+            return Ok(serde_json::json!({"locked": true, "lock": lock}));
+        }
+        Ok(crate::passport::page(&*friends_hub()?))
+    })
+    .await
+}
+
+// ---- Privacy (vault.rs, docs/leyline/privacy.md): a passphrase on this PC's Passport, and who sees each part of
+// the profile card. The passphrase is never logged, kept or sent back.
+
+#[tauri::command]
+async fn passport_unlock(passphrase: String) -> Result<(), String> {
+    blocking(move || crate::vault::unlock(&settings::app_dir(), &passphrase)).await
+}
+
+#[tauri::command]
+async fn passport_lock(passphrase: String) -> Result<String, String> {
+    blocking(move || crate::vault::lock(&settings::app_dir(), &passphrase)).await
+}
+
+#[tauri::command]
+async fn passport_lock_off(passphrase: String) -> Result<String, String> {
+    blocking(move || crate::vault::unlock_for_good(&settings::app_dir(), &passphrase)).await
+}
+
+#[tauri::command]
+async fn passport_plain_forget(passphrase: String) -> Result<String, String> {
+    blocking(move || crate::vault::forget_plain_copy(&settings::app_dir(), &passphrase)).await
+}
+
+#[tauri::command]
+async fn passport_visibility(field: String, level: String) -> Result<(), String> {
+    blocking(move || {
+        let h = friends_hub()?;
+        crate::passport::set_visibility(&h, &field, &level)?;
+        std::thread::spawn(move || h.presence_all(true));
+        Ok(())
+    })
+    .await
 }
 
 #[tauri::command]
@@ -4018,27 +4587,7 @@ fn classic_invite_now() -> Result<DenInvite, String> {
     // friends' lasting logins are claimed in front of the login server (host/worldfriends.rs)
     let front = wf::front_start(classic::LOGIN_PORT, classic_friends_of(&mine, &secret))?;
     std::fs::write(p.share.join("den-lite.remote"), format!("{front} {}\n", classic::WORLD_PORT)).map_err(|e| e.to_string())?;
-    let now = litenet::state();
-    if now.running && now.realm_id != mine {
-        litenet::stop();
-        std::thread::sleep(Duration::from_millis(300));
-    }
-    let mut tunnel = litenet::start(litenet::Setup {
-        endpoint: litenet::Endpoint::relay(realms::RELAY),
-        relay_name: realms::RELAY.into(),
-        seed,
-        name: classic::REALM_NAME.into(),
-        invite_secret: secret.clone(),
-        den_dir: p.share.clone(),
-        realm_list: true,
-    });
-    for _ in 0..40 {
-        if tunnel.connected || !tunnel.last_error.is_empty() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-        tunnel = litenet::state();
-    }
+    let tunnel = invite_tunnel(&mine, seed, classic::REALM_NAME, &secret, &p.share);
     let (user, pass, expires) = classic::add_friend(&p)?;
     wf::add_ticket(&p.share, &user, &pass, now_secs())?;
     let (lan, lan_way) = match denways::lan_address() {
@@ -4048,16 +4597,20 @@ fn classic_invite_now() -> Result<DenInvite, String> {
             Err(e) => (None, InviteWay { id: "lan", ok: false, line: format!("Same network: off ({e}). Allow Leyline on private networks in your firewall, then Invite again.") }),
         },
     };
-    let relay_way = if tunnel.last_error.is_empty() {
-        InviteWay { id: "relay", ok: true, line: "Leyline relay: on (works from anywhere; the relay only passes the game's connection through).".into() }
-    } else {
-        InviteWay { id: "relay", ok: false, line: format!("Leyline relay: {}", tunnel.last_error) }
-    };
+    let relay_way: InviteWay = crate::host::coop::relay_way(&tunnel).into();
     let own_way = InviteWay { id: "own", ok: false, line: "Your own address: not used for Leyline Solo.".into() };
     let link = litenet::invite_link(realms::RELAY, &mine, &secret, Some((&user, &pass)));
     let code = denhost::code_from_link(&link).unwrap_or_default();
-    let link = wf::with_mark(&denways::with_ways(&link, lan.as_deref(), None));
-    Ok(DenInvite { link, code, name: "your friend".into(), expires, tunnel, ways: vec![lan_way, own_way, relay_way] })
+    // the first era's mark (the friend's forwarder rewrites its realm list that way) and this PC's key
+    let link = crate::host::coop::with_era(&wf::with_mark(&denways::with_ways(&link, lan.as_deref(), None)), true);
+    let offered = crate::p2p::link::offer_world(&mine, &secret, front, classic::WORLD_PORT);
+    let key_way: InviteWay = crate::host::coop::key_way(&offered).into();
+    let link = crate::p2p::link::with_my_key(&link);
+    let world = crate::host::coop::world_name(&p.share, classic::REALM_NAME);
+    if offered.is_ok() {
+        door_open("classic", &p.share, seed, &world, &secret);
+    }
+    Ok(DenInvite { link, code, name: "your friend".into(), expires, tunnel, ways: vec![lan_way, key_way, own_way, relay_way], world, host: invite_host_name() })
 }
 
 /// Sharing Leyline Solo ends: its same-network forwarder and its tunnel (when they are its own).
@@ -4073,6 +4626,12 @@ fn classic_share_off() {
     if ws::lan_layout() == Some(ws::Layout::Classic) {
         ws::lan_stop();
     }
+    if litenet::key_path(&p.share).is_file() {
+        if let Ok(pk) = litenet::load_or_create_key(&litenet::key_path(&p.share)).and_then(|s| litenet::public_key(&s)) {
+            crate::p2p::link::withdraw_world(&litenet::realm_id(&pk));
+        }
+    }
+    friends_world_closed("classic");
     crate::host::worldfriends::front_stop();
     if let Some(w) = classic_friends_here() {
         crate::host::worldfriends::share_stopped(&w);
@@ -5144,7 +5703,7 @@ async fn run_update_check(app: AppHandle) -> UpdView {
                 // the built-in public key first, then the owner's offline backup keys (branding.json
                 // updates.backup_pubkeys), so a release signed with a backup key still installs if the main key is lost
                 let mut keys: Vec<Option<String>> = vec![None];
-                keys.extend(crate::branding::get().updates.backup_pubkeys.iter().cloned().map(Some));
+                keys.extend(update::spare_keys().into_iter().map(Some));
                 let mut one: Result<Option<(tauri_plugin_updater::Update, Vec<u8>)>, String> = Ok(None);
                 for key in keys {
                     one = async {
@@ -5336,6 +5895,9 @@ pub fn run() {
                 }
             }
             start_update_timer(app.handle().clone());
+            if crate::p2p::worldlist::load(&settings::app_dir()).worlds.values().any(|w| w.listed) {
+                listing_loop_start(); // a world listed before: its heartbeat again whenever it runs
+            }
             crate::host::charsave::start_timer(settings::app_dir()); // a character save every 30 minutes while a world runs
             crate::p2p::cmds::magnet_from_args(); // a shared magnet: link (only with the magnet_links flag on)
             crate::agents::commands::start(app.handle().clone()); // Agents: the heartbeat `Leyline mcp` looks for (agents.rs)
@@ -5373,6 +5935,7 @@ pub fn run() {
                     // a world is running: it is saved and stopped first, or the page asks (friends are in it)
                     api.prevent_close();
                 } else if window.label() == "main" {
+                    listing_close_all();   // listed worlds' closing records (best effort)
                     // Leyline closes: friends see "offline" now instead of ten minutes later (at most a second's wait;
                     // a slow relay mailbox is left to time out on its own)
                     if let Some(h) = crate::p2p::friendnet::current() {
@@ -5401,6 +5964,10 @@ pub fn run() {
             play_realm,
             play_realm_herokey,
             join_invite,
+            friends_door_join, // Join by Passport, no invite (host/coop.rs)
+            world_friends_join,
+            world_set_name,
+            door_join,
             back_to_official,
             restore_realmlist,
             catalog_listing,
@@ -5545,7 +6112,12 @@ pub fn run() {
             world_choices,
             world_settings_get, // Single player's world settings before the first load and later (host/spsettings.rs)
             world_settings_set,
-            world_set_listed, // a world on the public list via the DHT (p2p/dht.rs publish_realm; no button yet)
+            world_set_listed, // List this world (p2p/worldlist.rs): the world card's switch, kept per world
+            world_listed_get,
+            world_listing_details,
+            world_listing_record,
+            listed_world_join, // the Realms page's listed worlds: Join by the host's key, Report
+            listed_world_report,
             world_mods_get, // Single player's "Mods in this world": the engine's own modules, off or on (host/worldmods.rs)
             world_mods_set,
             world_play,
@@ -5561,6 +6133,15 @@ pub fn run() {
             local_characters,
             online_characters,
             chars_saves,
+            visits_view,
+            visits_ask,
+            visit_go,
+            visit_home,
+            visit_review,
+            visit_accept,
+            visit_dismiss,
+            visits_rule,
+            visits_send_home,
             chars_backup_now,
             chars_bring_preview,
             chars_bring,
@@ -5581,6 +6162,11 @@ pub fn run() {
             friends_state,
             friends_start,
             passport_state,
+            passport_unlock,
+            passport_lock,
+            passport_lock_off,
+            passport_plain_forget,
+            passport_visibility,
             passport_setup,
             passport_phrase,
             passport_finish,

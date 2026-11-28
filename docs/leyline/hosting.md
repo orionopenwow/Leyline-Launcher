@@ -16,7 +16,7 @@ Using the Leyline launcher? Its Host page does all of this in four steps: see [H
 
 Want a realm that stays up for good (a Vanilla+ realm on a spare PC or a small server), or already run a server and want it on the realm list? See [Keep your realm up 24/7](always-on.md): one command either way.
 
-Already run an AzerothCore or TrinityCore server and want Hero Key sign-in on it? See [Bring your server](join-network.md). Want to help carry other players' connections from your PC? See [Help carry the network](be-a-node.md).
+Already run an AzerothCore, TrinityCore or CMaNGOS server? Open a [Leyline door](bring-your-server.md) beside it: players' launchers make their logins there, no relay needed. (Hero Key sign-in through a relay: [Bring your server](join-network.md).) Want to help carry other players' connections from your PC? See [Help carry the network](be-a-node.md).
 
 ## What you need
 
@@ -140,6 +140,17 @@ Without `leyline`, the host scripts (`Host a Wrath realm.bat`, `host-wrath-realm
 - Warden is on for public realms (stock clients) and off for private ones, so the browser client can join.
 
 Keep `state/` and `.env`. They are the realm's identity: its key, invite and passwords. The realm id comes from the key, so a reinstall with the same `state/` keeps the same id, ports and listing.
+
+## List your world
+
+A world you host in the launcher (Host › a template › Start) can be listed with one switch: **List this world** on
+its card. Players then find it on their Realms page and join it by your PC's key, with no invite and no address.
+How it works, and what is and isn't tested yet, is in [Host for friends](host-for-friends.md#list-your-world).
+
+For the website's Realms page, press **Copy the listing for the website** and send the record to the site's owner,
+who pastes it into `site/mesh-records.json` (see `site/README.md`). The build checks its signature; the page shows the
+world with a **Join in Leyline** link (`leyline://realm/<id>`). The page can't tell whether the world is up now: the
+launcher finds that out on the network.
 
 ## The relay
 

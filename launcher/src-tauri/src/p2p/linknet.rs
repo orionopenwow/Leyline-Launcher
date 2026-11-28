@@ -199,8 +199,13 @@ pub struct Link {
     /// Community relays (keys from verified relay cards) and their helpers.
     community: Mutex<Vec<[u8; 32]>>,
     card_helpers: Mutex<Vec<String>>,
+    /// The relays in the endpoint's list now (`use_relays`, from p2p/relays.rs `choose`).
+    pub relays_in_use: Mutex<Vec<String>>,
     /// Be a node is running with its relay switch on (p2p/node.rs).
     pub node_relay: AtomicBool,
+    /// The blind mailbox this PC serves (p2p/mailbox.rs): the running Carry-players relay's own
+    /// (p2p/relaynode.rs `RelayNode::mailbox`), mounted by [`node_tick`] while it runs. None: no mailbox here.
+    mailbox: Mutex<Option<Arc<Mutex<super::mailbox::Mailbox>>>>,
     pub friend_budget: Mutex<Budget>,
     pub community_budget: Mutex<Budget>,
     pub held: Mutex<Held>,
@@ -228,6 +233,10 @@ fn now() -> u64 {
     super::friendnet::now()
 }
 
+fn cfg_helpers_in_use(h: &[RelayUrl]) -> Vec<String> {
+    h.iter().map(|u| u.to_string()).collect()
+}
+
 impl Link {
     /// A new endpoint for `me`. Needs the runtime (call inside it).
     pub async fn bind(me: PeerIdentity, app: Option<PathBuf>, cfg: LinkSettings, book: Arc<dyn Book>, opts: Options) -> Result<Arc<Link>, String> {
@@ -245,7 +254,8 @@ impl Link {
             let b = Endpoint::builder(presets::Minimal)
                 .secret_key(SecretKey::from_bytes(&device.secret()))
                 .alpns(vec![ALPN.to_vec()])
-                .relay_mode(if helpers.is_empty() { RelayMode::Disabled } else { RelayMode::custom(helpers.clone()) })
+                // always a relay list, maybe empty: relays from cards are added and dropped while it runs (`use_relays`)
+                .relay_mode(RelayMode::custom(helpers.clone()))
                 .portmapper_config(if cfg.router_port { PortmapperConfig::default() } else { PortmapperConfig::Disabled });
             if opts.dht {
                 b.address_lookup(iroh_mainline_address_lookup::DhtAddressLookup::builder())
@@ -281,7 +291,9 @@ impl Link {
             lookups: Mutex::new(Vec::new()),
             community: Mutex::new(Vec::new()),
             card_helpers: Mutex::new(Vec::new()),
+            relays_in_use: Mutex::new(cfg_helpers_in_use(&helpers)),
             node_relay: AtomicBool::new(false),
+            mailbox: Mutex::new(None),
             held: Mutex::new(held),
             offers: Mutex::new(HashMap::new()),
             step_timeout: opts.step_timeout,
@@ -337,12 +349,31 @@ impl Link {
         *self.card_helpers.lock().unwrap() = helpers.into_iter().filter(|h| link::helper_ok(h)).take(8).collect();
     }
 
+    /// The endpoint's relay list becomes `urls` (p2p/relays.rs `choose`): new ones added, the others dropped.
+    pub async fn use_relays(&self, urls: Vec<String>) {
+        let want: Vec<RelayUrl> = urls.iter().filter(|u| link::helper_ok(u)).filter_map(|u| u.parse().ok()).take(super::relays::MAX_IN_MAP).collect();
+        let have: Vec<RelayUrl> = self.relays_in_use.lock().unwrap().iter().filter_map(|u| u.parse().ok()).collect();
+        for u in have.iter().filter(|u| !want.contains(u)) {
+            self.ep.remove_relay(u).await;
+        }
+        for u in want.iter().filter(|u| !have.contains(u)) {
+            // no QUIC address discovery: community relays on home PCs have no TLS name for it
+            self.ep.insert_relay(u.clone(), Arc::new(iroh::RelayConfig::new(u.clone(), None))).await;
+        }
+        *self.relays_in_use.lock().unwrap() = want.iter().map(|u| u.to_string()).collect();
+    }
+
     /// Be a node's relay: on with its caps (daily MB, streams at once), or off.
     pub fn set_node_relay(&self, on: bool, day_bytes: u64, streams: u32) {
         let mut b = self.community_budget.lock().unwrap();
         b.cap = day_bytes;
         b.max_live = streams;
         self.node_relay.store(on, Ordering::Relaxed);
+    }
+
+    /// Serve `mb` as this PC's blind mailbox (the relay node's), or none.
+    pub fn mount_mailbox(&self, mb: Option<Arc<Mutex<super::mailbox::Mailbox>>>) {
+        *self.mailbox.lock().unwrap() = mb;
     }
 
     pub fn set_cfg(&self, s: LinkSettings) {
@@ -567,6 +598,57 @@ impl Link {
         sent
     }
 
+    /// Community relays known now (verified relay cards).
+    pub fn community_keys(&self) -> Vec<[u8; 32]> {
+        self.community.lock().unwrap().clone()
+    }
+
+    /// A sealed message for `to` (offline, and no friend we share online to keep it) left in the blind mailbox of up
+    /// to [`super::mailbox::FAN_OUT`] community relays (p2p/mailbox.rs). How many took it.
+    pub async fn mailbox_post(&self, to: &[u8; 32], env: &Value) -> Result<usize, String> {
+        let relays = super::mailbox::pick(&self.community_keys(), &self.me.public_key, to);
+        if relays.is_empty() {
+            return Err("no community relay known".into());
+        }
+        let (mut n, mut tried) = (0, Vec::new());
+        for r in relays {
+            let res = async {
+                let (mut s, _) = self.dial(&r, super::mailbox::SVC, "", QUICK_TOTAL, false).await?;
+                super::mailbox::request(&mut s, &serde_json::json!({"op": "post", "env": env})).await
+            }
+            .await;
+            match res {
+                Ok(_) => n += 1,
+                Err(e) => tried.push(e),
+            }
+        }
+        if n == 0 {
+            return Err(format!("no community relay took it ({})", tried.join("; ")));
+        }
+        Ok(n)
+    }
+
+    /// This launcher's boxes from the community relays it knows (each asked until it has no more).
+    pub async fn mailbox_fetch(&self) -> Vec<Value> {
+        let me = self.me.public_key;
+        let mut out = Vec::new();
+        for r in super::mailbox::pick(&self.community_keys(), &me, &me) {
+            for _ in 0..8 {
+                let res = async {
+                    let (mut s, _) = self.dial(&r, super::mailbox::SVC, "", QUICK_TOTAL, false).await?;
+                    super::mailbox::request(&mut s, &serde_json::json!({"op": "fetch"})).await
+                }
+                .await;
+                let Ok(a) = res else { break };
+                out.extend(a["boxes"].as_array().into_iter().flatten().take(super::mailbox::PER_PEER).cloned());
+                if a["more"] != true {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     // -------------------------------------------------------------------------------------------- serving
 
     /// Offer a shared world's two ports to friends holding its invite.
@@ -619,7 +701,8 @@ impl Link {
             return Ok(None);
         }
         match self.offers.lock().unwrap().get(svc) {
-            Some(o) if link::same(&o.knock, knock) => Ok(Some(o.port)),
+            // an invite's knock, or a listed world's public code (p2p/worldlist.rs)
+            Some(o) if link::same(&o.knock, knock) || super::worldlist::public_knock_ok(svc, knock) => Ok(Some(o.port)),
             Some(_) => Err("that invite isn't good here".into()),
             None => Err("that world isn't shared right now".into()),
         }
@@ -628,6 +711,14 @@ impl Link {
     async fn serve(self: Arc<Self>, from: [u8; 32], mut s: Stream) -> Result<(), String> {
         let h: Header = serde_json::from_value(tokio::time::timeout(self.step_timeout, read_json(&mut s)).await.map_err(|_| "slow".to_string())??).map_err(|_| "not understood".to_string())?;
         match h {
+            // the blind mailbox (p2p/mailbox.rs), kept by this PC's Carry-players relay while it runs
+            Header::Svc { svc, .. } if svc == super::mailbox::SVC => {
+                let mb = self.mailbox.lock().unwrap().clone().filter(|_| self.node_relay.load(Ordering::Relaxed));
+                let pre = mb.as_ref().map(|_| ()).ok_or_else(|| "this PC keeps no mailbox".to_string());
+                write_json(&mut s, &link::answer(&pre)).await?;
+                let mb = mb.ok_or("this PC keeps no mailbox")?;
+                tokio::time::timeout(self.step_timeout, super::mailbox::serve(&mb, from, &[], &mut s, now())).await.map_err(|_| "slow".to_string())?
+            }
             Header::Svc { svc, knock } => {
                 let pre = self.precheck(&svc, &knock);
                 write_json(&mut s, &link::answer(&pre.as_ref().map(|_| ()).map_err(Clone::clone))).await?;
@@ -838,19 +929,120 @@ pub fn presence_part() -> Option<Value> {
     let l = current()?;
     let (ips, helpers) = l.my_hints();
     let port = l.ep.bound_sockets().first().map(|a| a.port()).unwrap_or(link::LINK_PORT);
-    let relays: Vec<Value> = relay_card_now().into_iter().collect();
+    let mut relays: Vec<Value> = relay_card_now().into_iter().collect();
+    relays.extend(relay_public_card());
     Some(serde_json::json!({"v": 1, "port": port, "cert": l.my_cert, "ips": ips.iter().map(|a| a.to_string()).collect::<Vec<_>>(), "helpers": helpers, "relays": relays}))
 }
 
 /// Be a node's look (node.rs `tick`): the relay for other players runs while this PC chose it (Settings › Network,
-/// "Carry sealed connections for other players"), the node switch is on, not paused, and not resting. It needs no
-/// site flag: there is no server to set one. Caps are Be a node's own (data per day, connections at once).
-pub fn node_tick(s: &super::node::NodeSettings, state: super::node::State, killed: bool) {
+/// "Carry players"), the node switch is on, not paused, and not resting. It needs no site flag: there is no server to
+/// set one. Caps are Be a node's own (data per day, connections at once). Two relays run together: the go-between by
+/// key (`carry`, sealed Leyline streams) and iroh's relay server (p2p/relaynode.rs) for any launcher's encrypted QUIC.
+/// Returns what passed through the relay server since the last look: (bytes, joins), for node.rs's counts.
+pub fn node_tick(s: &super::node::NodeSettings, state: super::node::State, killed: bool, today_bytes: u64) -> (u64, u64) {
     use super::node::State;
-    let Some(l) = current() else { return };
-    let chosen = l.cfg.lock().unwrap().community_relay;
-    let on = chosen && s.on && !s.paused && !killed && !matches!(state, State::RestingBattery | State::RestingInUse | State::DayCap);
+    let Some(l) = current() else {
+        stop_relay(None);
+        return (0, 0);
+    };
+    let cfg = l.cfg.lock().unwrap().clone();
+    let on = cfg.community_relay && s.on && !s.paused && !killed && !matches!(state, State::RestingBattery | State::RestingInUse | State::DayCap);
     l.set_node_relay(on, super::node::day_bytes(s), s.max_peers);
+    let Some(app) = l.app.clone() else { return (0, 0) };
+    if !on {
+        l.mount_mailbox(None);
+        stop_relay(Some(&app));
+        return (0, 0);
+    }
+    let mut g = RELAY.lock().unwrap();
+    if g.is_none() {
+        let router = cfg.router_port;
+        match block(async move { super::relaynode::RelayNode::start(std::net::Ipv4Addr::UNSPECIFIED.into(), super::relays::RELAY_PORT, s.max_peers, router).await }) {
+            Ok(node) => *g = Some(Running { node, seen_bytes: 0, seen_joins: 0, card: None, why: String::new() }),
+            Err(_) => return (0, 0),   // tried again at the next look; the error may name an address, so it isn't logged
+        }
+    }
+    let r = g.as_mut().expect("just started");
+    // the relay node keeps the blind mailbox too: a Carry-players relay serves both
+    l.mount_mailbox(Some(r.node.mailbox.clone()));
+    r.node.set_caps(s.max_peers, today_bytes >= super::node::day_bytes(s));
+    let (b, j) = (r.node.bytes(), r.node.gate.joins.load(Ordering::Relaxed));
+    let delta = (b.saturating_sub(r.seen_bytes), j.saturating_sub(r.seen_joins));
+    (r.seen_bytes, r.seen_joins) = (b, j);
+    // where it can be reached, and its card
+    let lan = l.my_hints().0.into_iter().map(|a| a.ip()).find(link::lan_ip);
+    let reach = super::relaynode::reach(&cfg.relay_address, r.node.mapped(), lan, r.node.port);
+    r.why = match (&reach, cfg.router_port) {
+        (Some((_, super::relays::Reach::Public)), _) => String::new(),
+        (_, false) => "This PC can relay only for friends on its network: allow your router to open a port, or type a port you opened.".into(),
+        (_, true) => "This PC can relay only for friends on its network: your router didn't open a port.".into(),
+    };
+    let key = super::relays::relay_key(&app);
+    r.card = match (&reach, &key) {
+        (Some((url, rch)), Ok(k)) => {
+            let n = super::relays::Now { url: url.clone(), region: cfg.region.clone(), reach: *rch, live: r.node.gate.live.load(Ordering::Relaxed) as u64,
+                max_live: s.max_peers as u64, day_mb: s.day_mb as u64, today_mb: today_bytes / (1024 * 1024) };
+            Some(super::relays::make_card(k, &n, now()))
+        }
+        _ => None,
+    };
+    let public = matches!(reach, Some((_, super::relays::Reach::Public)));
+    let addr = reach.as_ref().filter(|_| public).and_then(|(u, _)| u.strip_prefix("http://").map(String::from));
+    let card = r.card.clone();
+    drop(g);
+    // a public card goes in this PC's gossip store (it spreads friend to friend) and on the DHT under the relay's key
+    if let (true, Some(c)) = (public, &card) {
+        let mut m = super::gossip::load_store(&app, now());
+        if m.offer(c, now(), super::mesh::STAFF_KEYS) {
+            super::gossip::save_store(&app, &m);
+        }
+    }
+    if let Ok(k) = super::relays::dht_key(&app) {
+        let _ = super::dht::publish_relay(&app, k, addr, card.as_ref());
+    }
+    delta
+}
+
+struct Running {
+    node: super::relaynode::RelayNode,
+    seen_bytes: u64,
+    seen_joins: u64,
+    card: Option<Value>,
+    /// Why it can't be reached from anywhere ("" when it can).
+    why: String,
+}
+
+static RELAY: Mutex<Option<Running>> = Mutex::new(None);
+
+fn stop_relay(app: Option<&std::path::Path>) {
+    let r = RELAY.lock().unwrap().take();
+    if let Some(r) = r {
+        block(async move { r.node.stop().await });
+        if let (Some(app), Ok(k)) = (app, app.map(super::relays::dht_key).unwrap_or(Err(String::new()))) {
+            let _ = super::dht::publish_relay(app, k, None, None);
+        }
+    }
+}
+
+/// Stop this PC's relay now (a changed port choice; Carry players off). Be a node's next look starts it again when it
+/// should run.
+pub fn restart_relay() {
+    let app = current().and_then(|l| l.app.clone());
+    stop_relay(app.as_deref());
+}
+
+/// This PC's iroh relay card while it runs (public or same network only): friends get it with presence.
+pub fn relay_public_card() -> Option<Value> {
+    RELAY.lock().ok()?.as_ref()?.card.clone()
+}
+
+/// What Settings › Network shows about this PC's relay: running, reachable from anywhere, and why not.
+pub fn relay_status() -> (bool, bool, String, u64, u64) {
+    let g = RELAY.lock().unwrap();
+    match g.as_ref() {
+        Some(r) => (true, r.why.is_empty() && r.card.is_some(), r.why.clone(), r.node.gate.live.load(Ordering::Relaxed) as u64, r.node.gate.refused.load(Ordering::Relaxed)),
+        None => (false, false, String::new(), 0, 0),
+    }
 }
 
 /// This PC's relay card while its relay runs (`link::relay_card`): friends pass it on with presence.
@@ -885,6 +1077,79 @@ fn relays_from_friends(hub: &super::friendnet::Hub) -> (Vec<[u8; 32]>, Vec<Strin
     (keys, helpers)
 }
 
+/// The `link` part of each friend's presence (their relay cards are in it).
+fn friends_links(hub: &super::friendnet::Hub) -> Vec<Value> {
+    let b = hub.book.lock().unwrap();
+    b.friends.iter().filter_map(|f| f.presence.as_ref()).map(|p| p["msg"]["body"]["link"].clone()).filter(|v| v.is_object()).take(256).collect()
+}
+
+/// When each relay source was last read (seconds).
+#[derive(Default)]
+pub struct Clock {
+    pub gossip: u64,
+    pub mirrors: u64,
+    pub dht: u64,
+    pub ping: u64,
+}
+
+/// Learn relays (friends' presence each time; the gossip store, DHT look-ups and round trips every 10 minutes; the
+/// mirrors every 6 hours), keep them (`cache/relays.json`) and put the best in the endpoint's list
+/// (p2p/relays.rs `choose`). With "Use community relays" off only the player's own typed helpers are used.
+pub async fn refresh_relays(l: &Arc<Link>, links: Vec<Value>, clock: &mut Clock) {
+    let Some(app) = l.app.clone() else { return };
+    let cfg = l.cfg.lock().unwrap().clone();
+    let t = now();
+    let (gossip, mirrors, dht, ping) = (t.saturating_sub(clock.gossip) >= 600, t.saturating_sub(clock.mirrors) >= 6 * 3600 && cfg.community,
+                                        t.saturating_sub(clock.dht) >= 600, t.saturating_sub(clock.ping) >= 600);
+    if gossip { clock.gossip = t; }
+    if mirrors { clock.mirrors = t; }
+    if dht { clock.dht = t; }
+    if ping { clock.ping = t; }
+    let urls = tokio::task::spawn_blocking(move || {
+        use super::relays::{self, Directory, Source};
+        let mine = relays::relay_key_if_any(&app);
+        let mut d = Directory::load(&app);
+        for p in &links {
+            relays::take_presence(&mut d, p, t, mine.as_ref());
+        }
+        if gossip {
+            let m = super::gossip::load_store(&app, t);
+            for (k, (_, r)) in &m.recs {
+                if k.starts_with("n-") {
+                    d.offer(r, Source::Gossip, t, mine.as_ref());
+                }
+            }
+        }
+        if mirrors {
+            for u in super::mesh::mirrors().iter().take(4) {
+                if let Ok(doc) = crate::net::get_json(u, Duration::from_secs(5)) {
+                    relays::take_list(&mut d, &doc, Source::Mirror, t, mine.as_ref());
+                }
+            }
+        }
+        if dht && super::flags::current(&app).dht {
+            let keys = d.to_look_up(t);
+            if !keys.is_empty() {
+                if let Ok(board) = super::dht::client(&app) {
+                    for k in keys {
+                        if let Some(h) = super::dht::resolve_with(board.as_ref(), &app, &k, t) {
+                            d.refresh(&k, &h, t);
+                        }
+                    }
+                }
+            }
+        }
+        if ping {
+            let rtt: HashMap<String, f64> = d.urls(t).into_iter().take(8).filter_map(|u| relays::ping(&u, Duration::from_millis(1500)).map(|r| (u, r))).collect();
+            d.set_rtt(&rtt);
+        }
+        d.trim(t);
+        d.save(&app);
+        if cfg.community { relays::choose(&d, &cfg.helpers, &cfg.region, t) } else { cfg.helpers.clone() }
+    }).await.unwrap_or_default();
+    l.use_relays(urls).await;
+}
+
 /// Start the launcher's endpoint for the friends hub (once; again after a stop). Off in Settings › Network: none.
 pub fn start_for(hub: &Arc<super::friendnet::Hub>) -> Result<(), String> {
     if current().is_some() {
@@ -904,8 +1169,11 @@ pub fn start_for(hub: &Arc<super::friendnet::Hub>) -> Result<(), String> {
     }
     *LINK.lock().unwrap() = Some(l.clone());
     l.publish_pointer();
-    // messages kept for friends go out when they're reachable
+    // messages kept for friends go out when they're reachable; relays are learned and chosen
     runtime().spawn(async move {
+        let mut clock = Clock::default();
+        let first = friends_links(&h3);
+        refresh_relays(&l, first, &mut clock).await;
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
             if current().map_or(true, |c| !Arc::ptr_eq(&c, &l)) {
@@ -913,7 +1181,13 @@ pub fn start_for(hub: &Arc<super::friendnet::Hub>) -> Result<(), String> {
             }
             let (keys, helpers) = relays_from_friends(&h3);
             l.set_community(keys, helpers);
+            let links = friends_links(&h3);
+            refresh_relays(&l, links, &mut clock).await;
             l.deliver_held().await;
+            // boxes left for this PC in community relays' blind mailboxes (p2p/mailbox.rs)
+            for env in l.mailbox_fetch().await {
+                let _ = h3.take(&env, super::friends::Via::Mailbox, now());
+            }
         }
     });
     Ok(())
@@ -1199,6 +1473,88 @@ mod tests {
         b.ep.close().await;
     }
 
+    /// Wait (at most 20 s) until `l` sits on a relay (its home relay is in its own hints).
+    async fn on_a_relay(l: &Link) -> String {
+        for _ in 0..200 {
+            if let Some(u) = l.my_hints().1.into_iter().next() {
+                return u;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("never got a home relay");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_players_relay_brings_two_launchers_together_with_no_address_known() {
+        // Be a node › Carry players: iroh's relay server inside a launcher (here on 127.0.0.1)
+        let r = crate::p2p::relaynode::RelayNode::start("127.0.0.1".parse().unwrap(), 0, 4, false).await.unwrap();
+        let url = format!("http://127.0.0.1:{}", r.port);
+        let (a, _) = node(1, TestBook::default(), LinkSettings::default()).await;
+        let (b, bbook) = node(2, TestBook::default(), LinkSettings::default()).await;
+        // both learned the relay from its card and put it in their list
+        a.use_relays(vec![url.clone()]).await;
+        b.use_relays(vec![url.clone(), "bad url".into()]).await;
+        assert_eq!(*b.relays_in_use.lock().unwrap(), vec![format!("{url}/")]);
+        assert_eq!(on_a_relay(&b).await, format!("{url}/"));
+        // a knows only b's device key and b's relay (what presence or the DHT gives): no address at all
+        let t = Arc::new(link::Table::default());
+        t.put(b.public_key(), vec![Hint::Device(b.device_key()), Hint::Helper(url.clone())]);
+        a.add_lookup(t);
+        let env = json!({"v": 1, "to": id(2).peer_id, "box": "sealed"});
+        let way = a.send_envelope(&b.public_key(), &env, Duration::from_secs(30), false).await.unwrap();
+        assert_eq!(way, Way::HolePunch, "found through the relay");
+        assert_eq!(bbook.got.lock().unwrap()[0], (env, a.public_key()));
+        assert!(r.gate.joins.load(Ordering::Relaxed) >= 2, "both launchers joined through it");
+        assert!(r.bytes() > 0, "it carried their (encrypted) packets");
+        // dropping it from the list takes it out
+        b.use_relays(vec![]).await;
+        assert!(b.relays_in_use.lock().unwrap().is_empty());
+        a.ep.close().await;
+        b.ep.close().await;
+        r.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_relay_turns_launchers_away_over_its_cap() {
+        let r = crate::p2p::relaynode::RelayNode::start("127.0.0.1".parse().unwrap(), 0, 1, false).await.unwrap();
+        let url = format!("http://127.0.0.1:{}", r.port);
+        let (a, _) = node(1, TestBook::default(), LinkSettings::default()).await;
+        a.use_relays(vec![url.clone()]).await;
+        on_a_relay(&a).await;
+        let (b, _) = node(2, TestBook::default(), LinkSettings::default()).await;
+        b.use_relays(vec![url.clone()]).await;
+        for _ in 0..100 {
+            if r.gate.refused.load(Ordering::Relaxed) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(r.gate.refused.load(Ordering::Relaxed) > 0, "the second one is turned away (one at once)");
+        assert_eq!(r.gate.live.load(Ordering::Relaxed), 1);
+        // the day's data used up: nobody new
+        a.ep.close().await;
+        for _ in 0..100 {
+            if r.gate.live.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        r.set_caps(4, true);
+        let before = r.gate.refused.load(Ordering::Relaxed);
+        let (c, _) = node(3, TestBook::default(), LinkSettings::default()).await;
+        c.use_relays(vec![url]).await;
+        for _ in 0..100 {
+            if r.gate.refused.load(Ordering::Relaxed) > before {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(r.gate.refused.load(Ordering::Relaxed) > before, "closed for the day");
+        b.ep.close().await;
+        c.ep.close().await;
+        r.stop().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_mutual_friend_passes_sealed_bytes_and_respects_caps() {
         let (ka, kb, kc) = (id(1).public_key, id(2).public_key, id(3).public_key);
@@ -1308,8 +1664,142 @@ mod tests {
         }
     }
 
+    /// One guest forwarder per process (GUEST): the tests that start one take turns.
+    static ONE_GUEST: Mutex<()> = Mutex::new(());
+
+    /// A stand-in login server on 127.0.0.1: answers any bytes with one realm list naming `named`, in `classic` or the
+    /// later era's layout.
+    async fn realm_list_server(named: &'static str, classic: bool) -> u16 {
+        let srv = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sp = srv.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut c, _)) = srv.accept().await {
+                tokio::spawn(async move {
+                    let mut b = [0u8; 5];
+                    if c.read_exact(&mut b).await.is_ok() {
+                        let mut body = if classic { vec![0, 0, 0, 0, 1, 1, 0, 0, 0, 0] } else { vec![0, 0, 0, 0, 1, 0, 0, 0, 0] };
+                        body.extend(b"W\0");
+                        body.extend(named.as_bytes());
+                        body.push(0);
+                        body.extend(0.0f32.to_le_bytes());
+                        body.extend(if classic { vec![1, 1, 0] } else { vec![1, 1, 1, 0x10, 0x00] });
+                        if classic {
+                            body.extend(2u16.to_le_bytes());
+                        }
+                        let mut m = vec![0x10];
+                        m.extend((body.len() as u16).to_le_bytes());
+                        m.extend(body);
+                        let _ = c.write_all(&m).await;
+                    }
+                });
+            }
+        });
+        sp
+    }
+
+    /// The game's side through the guest forwarder: ask for the realm list, read it back as text.
+    async fn realm_list_via(addr: &str) -> String {
+        let mut game = tokio::net::TcpStream::connect(addr).await.unwrap();
+        game.write_all(&[0x10, 0, 0, 0, 0]).await.unwrap();
+        let mut got = vec![0u8; 3];
+        game.read_exact(&mut got).await.unwrap();
+        let n = u16::from_le_bytes([got[1], got[2]]) as usize;
+        let mut body = vec![0u8; n];
+        game.read_exact(&mut body).await.unwrap();
+        String::from_utf8_lossy(&body).to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_den_and_a_leyline_solo_invite_reach_the_host_by_key_through_127_0_0_1() {
+        use crate::host::{coop, litenet};
+        let _one = ONE_GUEST.lock().unwrap_or_else(|e| e.into_inner());
+        guest_stop();
+        // Your Den: Den Lite's friends' listeners (den-lite.remote); with no relay address written for it
+        // (coop::forget_relay_address), its realm list names its own port on 127.0.0.1
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("den-lite.public"), "203.0.113.9:8085\n").unwrap();
+        coop::forget_relay_address(d.path());
+        assert!(!d.path().join("den-lite.public").exists());
+        let den_login = realm_list_server("127.0.0.1:18085", false).await;
+        std::fs::write(d.path().join("den-lite.remote"), format!("{den_login} {den_login}\n")).unwrap();
+        let (host, _) = node(2, TestBook::default(), LinkSettings::default()).await;
+        let (guest, _) = node(1, TestBook::default(), LinkSettings::default()).await;
+        guest.add_lookup(table(&[&host]));
+        let (lp, wp) = litenet::remote_ports(d.path()).unwrap();
+        host.offer_world("kzdvvj2umnduyauf", "ABCDEFGHJKLMNPQRSTUVWXYZ", lp, wp);
+        // the Den's invite link with the host's keys (what den_invite now sends), as the friend's Join reads it
+        let link = litenet::invite_link(crate::realms::RELAY, "kzdvvj2umnduyauf", "ABCDEFGHJKLMNPQRSTUVWXYZ", Some(("GABCDE2345", "ABCDEFGH23456789")));
+        let link = link::with_key(&link, &identity::hex(&host.public_key()), &identity::hex(&host.device_key()));
+        assert_eq!(link::key_in(&link), Some(host.public_key()));
+        guest.learn_device(host.public_key(), link::device_in(&link).unwrap());
+        let (addr, way) = guest_start(&guest, host.public_key(), "kzdvvj2umnduyauf", "ABCDEFGHJKLMNPQRSTUVWXYZ", coop::layout_of_link(&link)).await.unwrap();
+        assert_eq!(way, Way::SameNetwork);
+        let wp_here = GUEST.lock().unwrap().as_ref().unwrap().world;
+        let text = realm_list_via(&addr).await;
+        assert!(text.contains(&format!("127.0.0.1:{wp_here}")) && !text.contains("18085"), "the Den's realm list names this PC's own port: {text}");
+        guest_stop();
+        // Leyline Solo: the first era's realm list, rewritten in its own layout (the link says so)
+        let solo_login = realm_list_server("127.0.0.1:8085", true).await;
+        host.offer_world("abcdefghijk2345a", "ABCDEFGHJKLMNPQRSTUVWXYZ", solo_login, solo_login);
+        let solo = coop::with_era(&litenet::invite_link(crate::realms::RELAY, "abcdefghijk2345a", "ABCDEFGHJKLMNPQRSTUVWXYZ", Some(("GABCDE2345", "ABCDEFGH23456789"))), true);
+        assert_eq!(coop::layout_of_link(&solo), crate::host::worldshare::Layout::Classic);
+        let (addr, _) = guest_start(&guest, host.public_key(), "abcdefghijk2345a", "ABCDEFGHJKLMNPQRSTUVWXYZ", coop::layout_of_link(&solo)).await.unwrap();
+        let wp_here = GUEST.lock().unwrap().as_ref().unwrap().world;
+        let text = realm_list_via(&addr).await;
+        assert!(text.contains(&format!("127.0.0.1:{wp_here}")), "the first era's realm list names this PC's own port: {text}");
+        guest_stop();
+        // the Den's sharing stopped: withdrawn, the key way refuses
+        host.withdraw_world("kzdvvj2umnduyauf");
+        assert!(guest.dial(&host.public_key(), "world:kzdvvj2umnduyauf:login", &link::knock("kzdvvj2umnduyauf", "ABCDEFGHJKLMNPQRSTUVWXYZ"), Duration::from_secs(10), false).await.err().unwrap().contains("isn't shared"));
+        host.ep.close().await;
+        guest.ep.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn with_no_shared_friend_online_a_message_waits_in_a_community_relays_blind_mailbox() {
+        let (ka, kb) = (id(1).public_key, id(2).public_key);
+        // a and b share no friend; n is a stranger to both that carries for the community
+        let (a, _) = node(1, TestBook::default(), LinkSettings::default()).await;
+        let (n, _) = node(4, TestBook::default(), LinkSettings { community_relay: true, ..Default::default() }).await;
+        a.add_lookup(table(&[&n]));
+        a.set_community(vec![n.public_key()], vec![]);
+        let sealed = identity::seal(&kb, b"for b only").unwrap();
+        let env = json!({"v": 1, "to": id(2).peer_id, "box": identity::b32(&sealed)});
+        // b is offline and no friend can keep it; n's relay isn't running yet: refused
+        assert!(a.hold(&kb, &env).await.is_err());
+        assert!(a.mailbox_post(&kb, &env).await.unwrap_err().contains("keeps no mailbox"));
+        // Carry players on: the relay node runs and its mailbox is mounted (what node_tick does)
+        let relay = crate::p2p::relaynode::RelayNode::start("127.0.0.1".parse().unwrap(), 0, 4, false).await.unwrap();
+        n.set_node_relay(true, 10 * 1024 * 1024, 4);
+        assert!(a.mailbox_post(&kb, &env).await.unwrap_err().contains("keeps no mailbox"), "no relay node, no mailbox");
+        n.mount_mailbox(Some(relay.mailbox.clone()));
+        assert_eq!(a.mailbox_post(&kb, &env).await.unwrap(), 1);
+        assert_eq!(relay.mailbox.lock().unwrap().held().0, 1, "kept by the relay node");
+        // something that isn't a sealed envelope is refused by the mailbox itself
+        assert!(a.mailbox_post(&kb, &json!({"v": 1, "to": id(2).peer_id, "box": "x", "say": "hi"})).await.is_err());
+        // a stranger asking gets nothing; b comes back and gets it, once, and only b can open it
+        let (x, _) = node(9, TestBook::default(), LinkSettings::default()).await;
+        x.add_lookup(table(&[&n]));
+        x.set_community(vec![n.public_key()], vec![]);
+        assert!(x.mailbox_fetch().await.is_empty());
+        let (b, _) = node(2, TestBook::default(), LinkSettings::default()).await;
+        b.add_lookup(table(&[&n]));
+        b.set_community(vec![n.public_key()], vec![]);
+        let got = b.mailbox_fetch().await;
+        assert_eq!(got, vec![env.clone()]);
+        assert_eq!(id(2).open(&identity::unb32(got[0]["box"].as_str().unwrap()).unwrap()).unwrap(), b"for b only");
+        assert!(b.mailbox_fetch().await.is_empty(), "handed over once");
+        let _ = ka;
+        for l in [a, b, n, x] {
+            l.ep.close().await;
+        }
+        relay.stop().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_guest_game_reaches_the_hosts_world_through_127_0_0_1() {
+        let _one = ONE_GUEST.lock().unwrap_or_else(|e| e.into_inner());
+        guest_stop();
         // the host's stand-in login server: answers any bytes with a realm list naming 127.0.0.1:8085
         let srv = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sp = srv.local_addr().unwrap().port();

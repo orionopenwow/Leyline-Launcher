@@ -74,11 +74,18 @@ pub struct LinkSettings {
     /// this PC's connection key (no address; p2p/dht.rs `publish_passport`). Off by default: friends find each
     /// other through presence and the same network without it.
     pub public_pointer: bool,
+    /// The player's region for this PC's relay card (p2p/relays.rs; one of `realms::REGIONS`, or empty). Their own
+    /// choice: never guessed from the address.
+    pub region: String,
+    /// A port the player opened by hand for this PC's relay (`host:port`), or empty: the relay then asks the router
+    /// (only with `router_port`) or serves this PC's own network only.
+    pub relay_address: String,
 }
 
 impl Default for LinkSettings {
     fn default() -> Self {
-        LinkSettings { on: true, help_friends: true, help_day_mb: 1024, help_streams: 4, router_port: false, community: true, helpers: Vec::new(), community_relay: false, public_pointer: false }
+        LinkSettings { on: true, help_friends: true, help_day_mb: 1024, help_streams: 4, router_port: false, community: true, helpers: Vec::new(), community_relay: false, public_pointer: false,
+                      region: String::new(), relay_address: String::new() }
     }
 }
 
@@ -97,6 +104,13 @@ pub fn clean(mut s: LinkSettings) -> LinkSettings {
     s.help_streams = s.help_streams.clamp(HELP_STREAMS.0, HELP_STREAMS.1);
     s.helpers.retain(|h| helper_ok(h));
     s.helpers.truncate(8);
+    if !super::relays::region_ok(&s.region) {
+        s.region.clear();
+    }
+    s.relay_address = s.relay_address.trim().to_ascii_lowercase();
+    if !s.relay_address.is_empty() && !super::dht::addr_ok(&s.relay_address) {
+        s.relay_address.clear();
+    }
     s
 }
 
@@ -306,7 +320,7 @@ pub enum Header {
 
 /// A service name: `friend` (one sealed friend message), or `world:<realm id>:login|world` (a shared world's port).
 pub fn svc_ok(s: &str) -> bool {
-    if s == "friend" {
+    if s == "friend" || s == super::mailbox::SVC {
         return true;
     }
     let mut p = s.split(':');
@@ -680,15 +694,40 @@ pub fn relay_card(me: &PeerIdentity, streams: (u64, u64), kbps: u64, helper: Opt
     let n = json!({"v": 1, "pubkey": me.public_hex(), "host": host, "http": format!("http://{host}"), "seq": now * 1000, "ts": now,
         "region": "", "volunteer": true, "seed": false, "ws": false, "mesh": true,
         "caps": {"realms": 0, "streams": streams.1, "kbps": kbps}, "load": {"realms": 0, "streams": streams.0}, "link": link});
-    json!({"kind": "relay", "sig": me.sign_doc(CTX_NODE, &n), "node": n})
+    // signed day to day by this PC's Passport device key when it has one (identity.rs `sign_owned`), its
+    // root-signed device record beside it; root-signed cards (older launchers) still check
+    let (sig, dev) = me.sign_owned(CTX_NODE, &n);
+    let mut rec = json!({"kind": "relay", "sig": sig, "node": n});
+    if let Some(d) = dev {
+        rec["dev"] = d;
+    }
+    rec
 }
 
 /// A relay card's key and helper, when the record verifies (the mesh's own check) and carries a `link` part.
 pub fn check_relay_card(rec: &Value, now: u64) -> Option<([u8; 32], Option<String>)> {
-    let (_, _, rec) = super::mesh::check(rec, now, super::mesh::STAFF_KEYS).ok()?;
+    let rec = match rec.get("dev").filter(|d| !d.is_null()) {
+        // a device-signed card (passport.rs `verify_owned`): the mesh's own rules, with the owner's device signing
+        Some(dev) => {
+            let mut root_form = rec.clone();
+            root_form.as_object_mut()?.remove("dev");
+            let n = &root_form["node"];
+            let ts = n["ts"].as_u64()?;
+            if n["v"].as_u64() != Some(1) || ts > now + super::mesh::SKEW || now.saturating_sub(ts) > super::mesh::NODE_TTL
+                || serde_json::to_vec(rec).ok()?.len() > 6000
+                || !crate::passport::verify_owned(n["pubkey"].as_str()?, n, CTX_NODE, rec["sig"].as_str()?, Some(dev)) {
+                return None;
+            }
+            root_form
+        }
+        None => super::mesh::check(rec, now, super::mesh::STAFF_KEYS).ok()?.2,
+    };
     let n = &rec["node"];
     if n["link"]["v"].as_u64() != Some(1) || n["link"]["alpn"].as_str() != Some(std::str::from_utf8(ALPN).ok()?) {
         return None;
+    }
+    if n["link"]["carry"] == json!(false) {
+        return None;   // an iroh relay's own card (p2p/relays.rs): not a go-between by key
     }
     let pk = identity::unhex32(n["pubkey"].as_str()?)?;
     Some((pk, n["link"]["helper"].as_str().filter(|h| helper_ok(h)).map(String::from)))
@@ -785,6 +824,19 @@ pub fn my_device_hex() -> Option<String> {
     }
 }
 
+/// This PC's peer key and connection (device) key, hex, starting the connections if they aren't running: what a
+/// listed world's heartbeat names to be joined by (p2p/worldlist.rs). None in a build without them.
+pub fn my_keys_hex() -> Option<(String, String)> {
+    #[cfg(all(feature = "link", desktop))]
+    {
+        super::linknet::ensure().ok().map(|l| (identity::hex(&l.public_key()), identity::hex(&l.device_key())))
+    }
+    #[cfg(not(all(feature = "link", desktop)))]
+    {
+        None
+    }
+}
+
 /// The DHT address lookup (`p2p/dht.rs` pointers) for the launcher's connections.
 pub fn dht_lookup() -> Option<std::sync::Arc<dyn Lookup>> {
     Some(std::sync::Arc::new(DhtLookup::live()))
@@ -837,7 +889,8 @@ pub fn guest_join(link: &str, realm_id: &str, secret: &str) -> Option<Result<(St
             l.learn_device(host, d);
         }
         let (rid, secret) = (realm_id.to_string(), secret.to_string());
-        Some(super::linknet::block(async move { super::linknet::guest_start(&l, host, &rid, &secret, crate::host::worldshare::Layout::Wrath).await }))
+        let layout = crate::host::coop::layout_of_link(link);
+        Some(super::linknet::block(async move { super::linknet::guest_start(&l, host, &rid, &secret, layout).await }))
     }
     #[cfg(not(all(feature = "link", desktop)))]
     {
@@ -1018,6 +1071,30 @@ mod tests {
         t["node"]["caps"]["streams"] = json!(999);
         assert!(check_relay_card(&t, now).is_none(), "tampered");
         assert!(check_relay_card(&card, now + 3 * 3600).is_none(), "expired");
+    }
+
+    #[test]
+    fn a_relay_card_is_signed_by_the_device_key_and_old_root_signed_ones_still_check() {
+        let now = super::super::mesh::now_secs();
+        let root = PeerIdentity::from_seed([4; 32]).unwrap();
+        let d = PeerIdentity::from_seed([204; 32]).unwrap();
+        let rec = crate::passport::make_device(&root, &d.public_hex(), "Desk", now, now);
+        let me = PeerIdentity::from_seed([4; 32]).unwrap().with_device([204; 32], rec).unwrap();
+        let card = relay_card(&me, (1, 20), 256, Some("https://helper.example.net"), now);
+        assert!(card.get("dev").is_some(), "signed by the device");
+        assert!(!crate::identity::verify_doc(&root.public_hex(), &card["node"], CTX_NODE, card["sig"].as_str().unwrap()), "not by the root");
+        assert_eq!(check_relay_card(&card, now), Some((root.public_key, Some("https://helper.example.net".into()))));
+        let mut t = card.clone();
+        t["node"]["caps"]["streams"] = json!(999);
+        assert!(check_relay_card(&t, now).is_none(), "tampered");
+        assert!(check_relay_card(&card, now + 3 * 3600).is_none(), "expired");
+        // another Passport's device record doesn't vouch for this key
+        let other = PeerIdentity::from_seed([5; 32]).unwrap();
+        let mut forged = card.clone();
+        forged["dev"] = crate::passport::make_device(&other, &d.public_hex(), "Desk", now, now);
+        assert!(check_relay_card(&forged, now).is_none());
+        // the old way, root-signed, still checks
+        assert!(check_relay_card(&relay_card(&root, (1, 20), 0, None, now), now).is_some());
     }
 
     #[test]

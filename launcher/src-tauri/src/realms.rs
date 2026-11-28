@@ -103,6 +103,9 @@ pub struct Realm {
     /// `loadouts::clean_shared`). Joining offers "Use this realm's loadout" (ui/loadouts.js); it is a new loadout in
     /// the player's game folder, so one click puts their own back.
     pub loadout: Option<crate::loadouts::Shared>,
+    /// An existing server's Leyline door (door.rs `from_listing`: `{door, key}`): Join makes the login agreement there
+    /// (`door_join`) and the launcher signs the game in.
+    pub door: Option<Value>,
 }
 
 /// A realm's suggested loadout from its listing, checked: None when it names nothing installable.
@@ -246,6 +249,9 @@ pub struct RealmList {
     pub from_cache: bool,
     pub saved_at: Option<u64>,
     pub error: Option<String>,
+    /// Worlds players listed from their own launchers (p2p/worldlist.rs), from the mesh, in their fair order: the
+    /// Realms page shows them beside the hand-picked list ("Hosted by a player"). Never cached: they live 15 minutes.
+    pub listed: Vec<crate::p2p::worldlist::Listed>,
 }
 
 /// The official realm: `SAMPLE_NAME`, ours, temporary (owner, 2026-10-29). Community realms
@@ -457,6 +463,7 @@ pub fn parse_community_in(v: &Value, all: bool) -> Vec<Realm> {
                 mods: parse_mods(r.get("mods")),
                 loadout: parse_loadout(r.get("loadout"), &s(r, "name", 32)),
                 mode: crate::host::modes::from_listing(r.get("mode")),
+                door: crate::door::from_listing(r),
                 realm_id: Some(rid),
             })
         })
@@ -498,6 +505,7 @@ pub fn fetch_all(app_dir: &Path) -> RealmList {
         });
         if let Some(doc) = mesh {
             with_mesh(&mut l, &doc);
+            l.listed = listed_from(app_dir, &doc);
         }
         l.network = totals(&l.realms);
         return l;
@@ -505,9 +513,20 @@ pub fn fetch_all(app_dir: &Path) -> RealmList {
     // with a server: the mesh's list when it found one, else today's listings
     if let Some(doc) = crate::p2p::mesh::fetch_doc(app_dir, &flags) {
         let _ = crate::settings::write_atomic(&cache_path(app_dir), doc.to_string().as_bytes());
-        return list_of(&doc, false, Some(crate::p2p::mesh::now_secs()), None);
+        let mut l = list_of(&doc, false, Some(crate::p2p::mesh::now_secs()), None);
+        l.listed = listed_from(app_dir, &doc);
+        return l;
     }
     fetch_network(&[NETWORK_URL, URL], app_dir)
+}
+
+/// The worlds players listed (p2p/worldlist.rs) in a mesh document, less this player's blocks, in their fair order;
+/// kept for Join and `leyline://realm/<id>`.
+pub fn listed_from(app_dir: &Path, doc: &Value) -> Vec<crate::p2p::worldlist::Listed> {
+    use crate::p2p::{mesh, worldlist};
+    let v = worldlist::from_doc(doc, &mesh::local_blocks(app_dir), mesh::now_secs(), &std::collections::HashMap::new());
+    worldlist::remember(&v);
+    v
 }
 
 /// The mesh's realms (a `source: mesh` realms.json document) added to a list: the ones `keep_realm` allows and that
@@ -671,7 +690,7 @@ fn list_of(doc: &Value, from_cache: bool, saved_at: Option<u64>, error: Option<S
             network = Totals { realms: r, players: p, bots: b };
         }
     }
-    RealmList { realms, network, from_cache, saved_at, error }
+    RealmList { realms, network, from_cache, saved_at, error, listed: Vec::new() }
 }
 
 pub fn fetch_all_from(url: &str, app_dir: &Path) -> RealmList {

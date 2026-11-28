@@ -515,7 +515,7 @@ pub fn choose<'a>(rec: &'a Value, relays: &HashMap<String, Value>, rtt: &HashMap
     best.map(|(_, e)| e)
 }
 
-fn score(live: bool, players: u64, bots: u64) -> f64 {
+pub fn score(live: bool, players: u64, bots: u64) -> f64 {
     if !live {
         return 0.0;
     }
@@ -533,7 +533,9 @@ pub fn view(rec: &Value, ep: Option<&Value>, now: u64) -> Value {
     let a = ep.map(|e| &e["att"]);
     let relay = a.and_then(|a| a["relay"].as_str()).or_else(|| beat["relay"].as_str()).unwrap_or("");
     let ts = beat["ts"].as_u64().unwrap_or(0);
-    let online = st["online"] == Value::Bool(true) && a.is_some() && now.saturating_sub(ts) <= 180 + 300;
+    // a world a player listed is joined by its host's key (p2p/worldlist.rs), with no relay endpoint
+    let keyed = super::worldlist::join_of(beat).is_some() && st["closing"] != Value::Bool(true);
+    let online = st["online"] == Value::Bool(true) && (a.is_some() || keyed) && now.saturating_sub(ts) <= 180 + 300;
     let n = |k: &str| st[k].as_u64().filter(|x| *x < 1_000_000);
     let text = |k: &str| r[k].as_str().unwrap_or("");
     let kind = Some(text("type")).filter(|t| TYPES.contains(t)).unwrap_or("PvE");
@@ -543,7 +545,7 @@ pub fn view(rec: &Value, ep: Option<&Value>, now: u64) -> Value {
     profile.insert("core".into(), json!(r["core"].as_str().unwrap_or("azerothcore")));
     profile.insert("address".into(), json!(relay));
     profile.insert("port".into(), a.map(|a| a["auth_port"].clone()).unwrap_or(Value::Null));
-    json!({
+    let mut v = json!({
         "schema": 1, "slug": format!("c-{rid}"), "name": text("name"), "official": false,
         "state": if online { "live" } else { "offline" },
         "tagline": text("tagline"), "summary": text("summary"), "type": kind,
@@ -563,7 +565,13 @@ pub fn view(rec: &Value, ep: Option<&Value>, now: u64) -> Value {
             "browser": a.is_some_and(|a| a["ws"] == Value::Bool(true)),
             "endpoints": rec["endpoints"].as_array().map(|x| x.len()).unwrap_or(0),
         },
-    })
+    });
+    if keyed {
+        v["beat"] = beat.clone();   // the verified heartbeat, for the Realms page's listed worlds (worldlist::from_doc)
+    }
+    // a realm reached through its own door (an existing server's Leyline door, door.rs), not a relay
+    crate::door::patch_view(rec, ep, now, &mut v);
+    v
 }
 
 /// The realms.json document for everything verified: each realm through its chosen relay. When that is a community
@@ -701,12 +709,27 @@ pub fn gather(sources: &[String], fetch: &(dyn Fn(&str) -> Result<Value, String>
     (gather_into(&mut m, &urls, fetch, now, staff) > 0).then_some(m)
 }
 
+/// Ask the doors [`crate::door::to_ask`] names (from DHT `pointers` and the door records `m` holds) and merge what
+/// they answer. 1 when at least one door answered, else 0 (counted with the record lists that answered).
+pub fn doors_into(m: &mut Merged, pointers: &[([u8; 32], super::dht::Hints)], now: u64, fetch: &(dyn Fn(&str) -> Result<Value, String> + Sync)) -> usize {
+    let held: Vec<Value> = m.recs.iter().filter(|(k, _)| k.starts_with("r-")).map(|(_, (_, r))| r).filter(|r| crate::door::from_record(r).is_some()).cloned().collect();
+    let asks = crate::door::to_ask(pointers, &held, now);
+    if asks.is_empty() {
+        return 0;
+    }
+    let got = crate::door::ask_doors(&asks, fetch);
+    let n = got.iter().filter(|r| m.offer(r, now, STAFF_KEYS)).count();
+    usize::from(n > 0 || !got.is_empty())
+}
+
 /// Everything this PC can learn with no server of ours: the records it holds (gossip store), then every source
 /// (`all_sources`). The store is updated with what verified (so friends get it too). None when nothing at all.
 pub fn gather_all(app_dir: &Path, seeds: &[&str], mirrors: &[String], fetch: &(dyn Fn(&str) -> Result<Value, String> + Sync), now: u64) -> Option<Merged> {
     let mut m = super::gossip::load_store(app_dir, now);
     let held = !m.recs.is_empty();
-    let answered = gather_into(&mut m, &all_sources(app_dir, seeds, mirrors, now), fetch, now, STAFF_KEYS);
+    let mut answered = gather_into(&mut m, &all_sources(app_dir, seeds, mirrors, now), fetch, now, STAFF_KEYS);
+    // doors found by their DHT pointer alone, or whose record went stale here, asked themselves (door.rs)
+    answered += doors_into(&mut m, &super::dht::cached_realms(app_dir, now), now, &crate::door::fetch_at);
     if answered == 0 && !held {
         return None;
     }
@@ -1044,7 +1067,7 @@ mod tests {
             let mut m = Merged::default();
             m.offer(&Key::new(7).realm(1, now, "Static One", "relay.static.example", vec![Key::new(8).ep(&Key::new(7).rid(), "relay.static.example", now, 40010, false)]), now, &[]);
             m
-        }, &HashMap::new(), false, &[], now)), network: Default::default(), from_cache: false, saved_at: None, error: None };
+        }, &HashMap::new(), false, &[], now)), network: Default::default(), from_cache: false, saved_at: None, error: None, listed: Vec::new() };
         assert_eq!(l.realms.len(), 1);
         crate::realms::with_mesh(&mut l, &doc);
         crate::realms::with_mesh(&mut l, &doc);
@@ -1058,6 +1081,25 @@ mod tests {
         let b = json!({"v": 1, "council": 1, "target": target, "reason": reason, "ts": ts, "expires": exp});
         let sigs: Vec<Value> = signers.iter().map(|k| json!({"key": k.pubhex(), "sig": k.sign(CTX_COUNCIL, &b)})).collect();
         json!({"kind": "block", "block": b, "sigs": sigs})
+    }
+
+    /// The cross-language vector (hosting/tests/test_mesh_council.py writes and checks it with wunet/mesh.py):
+    /// every case valid or refused the same way here, the same id, the same tie-break rank.
+    #[test]
+    fn the_council_vector_is_read_the_same_way_here() {
+        let v: Value = serde_json::from_str(include_str!("council-block-vector.json")).unwrap();
+        let now = v["now"].as_u64().unwrap();
+        let council: Vec<String> = v["council"].as_array().unwrap().iter().map(|k| k.as_str().unwrap().to_string()).collect();
+        let cases = v["cases"].as_array().unwrap();
+        assert!(cases.len() >= 10 && cases.iter().filter(|c| c["valid"] == json!(true)).count() == 2);
+        for c in cases {
+            let got = check_with(&c["record"], now, &[], &council);
+            assert_eq!(got.is_ok(), c["valid"].as_bool().unwrap(), "{}: {:?}", c["name"], got.as_ref().err());
+            if let Ok((id, _, _)) = got {
+                assert_eq!(Some(id.as_str()), c["id"].as_str(), "{}", c["name"]);
+            }
+            assert_eq!(sig_rank(&c["record"]), c["rank"].as_str().unwrap(), "{}: the tie-break", c["name"]);
+        }
     }
 
     #[test]
