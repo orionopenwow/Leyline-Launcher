@@ -1,10 +1,10 @@
 # The devkit's fast tests on every push and pull request: no game, no game data, no server.
 # Source: packaging/workflows/devkit.yml (Ship.bat and Release.bat copy it into .github/workflows).
+# Off on push since 30 Nov 2026: it checks the old Open Vanilla files (realm SQL, bridge.js, version.json, prepush.py)
+# that left this repo when it became Leyline, so it failed every push. The repo's own checks now run in the Leyline
+# repo's "leyline launcher" workflow. Run it by hand from Actions if the devkit ever comes back.
 name: devkit
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 permissions:
   contents: read
